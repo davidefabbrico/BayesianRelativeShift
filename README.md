@@ -14,20 +14,27 @@ split and merge moves. Continuous and binary responses are both supported.
 
 ## Installation
 
+The repository is not yet an installable R package (the `Rcpp` export files are still
+the template ones). Until it is, compile the sampler and source the R code directly:
+
 ```r
-# install.packages("devtools")
-devtools::install_github("davidefabbrico/BayesianRelativeShift")
+Rcpp::sourceCpp("src/MCMC.cpp")
+source("R/samplerCpp.R")
+source("R/utils.R")
 ```
 
-The sampler is written in C++ through `Rcpp`, so a working compiler toolchain is required
-(Rtools on Windows, Xcode command line tools on macOS). The binary model additionally uses
-`BayesLogit` for the Pólya-Gamma draws.
+The sampler is written in C++ through `Rcpp`/`RcppArmadillo`, so a working compiler
+toolchain is required (Rtools on Windows, Xcode command line tools on macOS). The binary
+model additionally uses `BayesLogit` for the Pólya-Gamma draws.
 
 ## Quick start
 
 The two entry points are `BRS_Gaussian` for continuous responses and `BRS_Binary` for
-binary ones. Both take the compositional design matrix `X`, the ancestral-path matrix `A`
-and the compact tree representation `M`, which encode the taxonomy.
+binary ones. Both take the node-level design matrix `X %*% A` (the leaf compositions
+times the ancestral-path matrix `A`, so that each column is the total relative abundance
+of the taxa below a node), the matrix `A` itself and the node index matrix `M` (one row
+per leaf, leaves in the first column, root column removed). The tree must be
+*uncompacted*: nodes with a single child are kept as separate nodes.
 
 ```r
 library(BayesianRelativeShift)
@@ -35,15 +42,19 @@ library(BayesianRelativeShift)
 # simulate a compositional design with a taxonomy
 dat <- gendata_scenario(n = 200, p = 100, scenario = 1, family = "gaussian")
 
+M <- dat$M2[, -ncol(dat$M2)]          # drop the root column
 fit <- BRS_Gaussian(
-  y        = dat$y,
-  X        = dat$x,
+  y        = dat$y - mean(dat$y),     # no intercept: centre the response
+  X        = dat$x %*% dat$A,
   A        = dat$A,
-  M        = dat$M2,
+  M        = M,
   num_iter = 10000,
   num_burn = 5000,
   num_thin = 5,
-  Xnew     = dat$xtest
+  Xnew     = dat$xtest %*% dat$A,
+  tau      = -log(0.15) / ncol(M),     # prior mean 0.15 at the deepest level
+  kappa    = nrow(M) / length(unique(as.vector(M[, -1]))),
+  adaptive_moves = FALSE
 )
 ```
 
@@ -55,9 +66,9 @@ dat <- gendata_scenario(n = 200, p = 100, scenario = 1, family = "binomial")
 
 fit <- BRS_Binary(
   y        = dat$y,
-  X        = dat$x,
+  X        = dat$x %*% dat$A,
   A        = dat$A,
-  M        = dat$M2,
+  M        = dat$M2[, -ncol(dat$M2)],
   num_iter = 10000,
   num_burn = 5000,
   num_thin = 5
@@ -68,31 +79,39 @@ fit <- BRS_Binary(
 
 | Argument | Meaning |
 | --- | --- |
-| `y`, `X` | response and compositional design matrix, rows of `X` summing to one |
+| `y`, `X` | response and node-level design matrix `X %*% A` (leaf compositions summing to one, times `A`) |
 | `Z` | optional matrix of non-compositional covariates |
-| `A`, `M` | ancestral-path matrix and compact representation of the taxonomic tree |
-| `priors` | prior hyperparameters, `c(c_beta, c_theta, a_sigma, b_sigma, alpha0, beta0)` |
-| `N` | number of nodes involved in a single split or merge move |
+| `A`, `M` | ancestral-path matrix and node index matrix of the (uncompacted) taxonomic tree, root removed |
+| `priors` | prior hyperparameters, `c(c_beta, c_theta, a_sigma, b_sigma, alpha0, beta0)`; `alpha0`, `beta0` are used only when `adaptive_levels = FALSE` |
+| `N` | number of nodes involved in a split or merge move; must be 1 |
 | `num_iter`, `num_burn`, `num_thin` | length of the chain, burn-in and thinning |
 | `Xnew`, `Znew` | optional test matrices, for out-of-sample prediction |
-| `adaptive_levels`, `tau`, `kappa` | depth-dependent prior on the node inclusion probabilities |
+| `adaptive_levels`, `tau`, `kappa` | depth-dependent prior: the nodes at depth l share the inclusion probability pi_l ~ Beta(kappa exp(-tau l), kappa (1 - exp(-tau l))), l = 1 for the children of the root |
+| `init_minimal` | start the chain from the coarsest tree (only the children of the root active) instead of the full tree |
+| `store_trees` | keep `A` and `M` of every saved draw (Gaussian only; `FALSE` for large trees) |
 | `adaptive_moves`, `lambda` | adaptive split and merge probabilities |
 | `gprior`, `g` | $g$-prior on the coefficients, Gaussian model only |
 
 ## Output
 
-Both functions return a list with the posterior draws of the regression coefficients
-(`beta`), of the non-compositional coefficients (`theta`), of the node inclusion
-probabilities (`pi`) and, in the Gaussian case, of the error variance (`sigma`). The visited
-trees are returned in `M` and `A`, the accepted moves in `move` and `accept`, the
-log-likelihood trace in `ll` and the out-of-sample predictions in `ypred` when a test set is
-supplied.
+Both functions return a list with the posterior draws of the visited trees (`model`, one
+column per node), of the regression coefficients on the leaves of the current tree
+(`beta`; the coefficient of the original leaf i is `(A %*% beta)[i]`), of the
+non-compositional coefficients (`theta`), of the level inclusion probabilities (`pi`, one
+column per level), and, in the Gaussian case, of the error variance (`sigma`). `level`
+and `parent` give the depth and the parent of every node. The Gaussian sampler also returns
+the matrices `M` and `A` of every saved draw when `store_trees = TRUE`. The accepted moves
+are in `move` and `accept`, the log-likelihood trace in `ll` and the out-of-sample
+predictions in `ypred` when a test set is supplied.
 
 ## Utilities
 
 The package also provides helpers used in the paper, among them `gendata_scenario` for
-simulating compositional data with a taxonomy, `matnode` and `ancmat` for building `M` and
-`A` from a taxonomy table, `hierarchical_mppi_threshold` for summarising the selected tree
+simulating compositional data with a taxonomy, `matnode` and `expmat` for building `M` and
+`A` from a taxonomy table (note: the trimming of single-child nodes in `matnode` is not
+reliable; use trees without compaction), `level_prior` for the prior on the level
+probabilities, `run_multiple_chains` for convergence diagnostics on chains started from
+the minimal and the full tree, `hierarchical_mppi_threshold` for summarising the selected tree
 through the tree-constrained posterior probabilities of inclusion, `tree_plot` and
 `tree_plot_minimal` for visualising it, and `confusion_matrix`, `sel_met` and
 `compute_auc` for evaluating selection performance.

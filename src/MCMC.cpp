@@ -1,7 +1,5 @@
-// =============================================================================
 // MCMC samplers for the Bayesian Relative-Shift model.
 // Gaussian and binary responses, with tree selection by Metropolis-Hastings.
-// =============================================================================
 
 
 // [[Rcpp::depends(RcppArmadillo)]]
@@ -54,50 +52,184 @@ void print_progress(int t, int iter, bool pb, const std::chrono::time_point<std:
   std::cout.flush();
 
   if (t >= iter - 1) {
-    std::cout << "\n\033[1;32m✓ MCMC completed successfully!\033[0m\n";
+    std::cout << "\n\033[1;32mMCMC completed successfully!\033[0m\n";
     std::cout << "Total time: \033[1;36m" << elapsed_sec << " seconds\033[0m\n";
   }
 }
 
 
-// Parameters of the Beta prior on the inclusion probability of each node.
-struct BetaPriorResult {
-  arma::vec alpha;
-  arma::vec beta;
+// Structure of the fixed tree, read once from the node index matrix M (one row
+// per leaf, one column per level, leaves in the first column, root column
+// removed). parent(j) is the parent of node j + 1, or -1 for the children of
+// the root; depth(j) is the number of edges between the root and node j + 1,
+// so that depth = 1 for the children of the root, as in Section 2.3 of the
+// paper. n_levels is the largest depth.
+struct TreeInfo {
+  arma::ivec parent;
+  arma::ivec depth;
+  int n_levels;
 };
 
-// Builds the node specific Beta prior. The expected inclusion probability decays
-// exponentially with the depth of the node, so that deeper nodes are penalised more.
-static BetaPriorResult compute_BetaPrior_nodes_cpp(const arma::imat& M,
-                                                   int    d,
-                                                   double tau,
-                                                   double kappa) {
-  int L = M.n_cols;
+// The sampler supports uncompacted trees only: every node must occupy a single
+// column of M, i.e. nodes with a single child are kept as separate nodes. All
+// the trees used in the paper are of this kind. A compacted tree (a node
+// repeated over several columns) or a missing entry stops the sampler here,
+// rather than producing a chain on the wrong tree.
+static TreeInfo tree_info_cpp(const arma::imat& M, int d) {
+  const int n_row = M.n_rows;
+  const int n_col = M.n_cols;
 
-  BetaPriorResult res;
-  res.alpha.set_size(d); res.alpha.zeros();
-  res.beta .set_size(d); res.beta .zeros();
+  arma::ivec col_of(d, arma::fill::value(-1));
+  TreeInfo info;
+  info.parent.set_size(d);
+  info.parent.fill(-2);                       // -2: not yet seen
+  info.depth.set_size(d);
+  info.depth.zeros();
 
-  for (int ell = 0; ell < L; ell++) {
-
-    double exp_decay = std::exp(-tau * (ell + 1.0));
-    double alpha_ell = kappa * exp_decay;
-    double beta_ell  = kappa * (1.0 - exp_decay);
-
-    std::set<int> nodes_at_level;
-    for (int i = 0; i < (int)M.n_rows; i++) {
-      int node = M(i, ell);
-      if (node > 0) nodes_at_level.insert(node);
-    }
-
-    for (int node : nodes_at_level) {
-      if (node < 1 || node > d) continue;
-      res.alpha(node - 1) = alpha_ell;
-      res.beta (node - 1) = beta_ell;
+  for (int i = 0; i < n_row; i++) {
+    for (int j = 0; j < n_col; j++) {
+      const int node = M(i, j);
+      if (node < 1 || node > d)
+        Rcpp::stop("M contains an entry outside 1..d (missing or zero): the "
+                   "sampler needs a complete node index matrix.");
+      if (col_of(node - 1) == -1) col_of(node - 1) = j;
+      else if (col_of(node - 1) != j)
+        Rcpp::stop("node %d appears in more than one column of M: compacted "
+                   "trees are not supported, keep nodes with a single child.",
+                   node);
+      const int par = (j == n_col - 1) ? -1 : M(i, j + 1);
+      if (info.parent(node - 1) == -2) info.parent(node - 1) = par;
+      else if (info.parent(node - 1) != par)
+        Rcpp::stop("node %d has two different parents in M: not a tree.", node);
+      info.depth(node - 1) = n_col - j;
     }
   }
+  if (arma::any(info.parent == -2))
+    Rcpp::stop("some columns of X do not correspond to any node of M.");
+  info.n_levels = n_col;
+  return info;
+}
 
-  return res;
+// Starting tree. By default the chain starts from the full tree (every node
+// active), as in the submitted analyses; with init_minimal it starts from the
+// coarsest tree, in which only the children of the root are active.
+static void init_minimal_tree_cpp(const arma::imat& M, arma::imat& A_curr,
+                                  arma::imat& M_curr) {
+  const int last = M.n_cols - 1;
+  A_curr.zeros();
+  M_curr.zeros();
+  for (int i = 0; i < (int)M.n_rows; i++) {
+    const int top = M(i, last);
+    A_curr(i, top - 1) = 1;
+    M_curr(i, last)    = top;
+  }
+}
+
+// Leaves of the current tree: active nodes none of whose children is active.
+// Under the moves of the sampler (complete splits and merges) these are the
+// leaves of T_gamma, on which the regression coefficients are defined.
+static arma::uvec current_leaves_cpp(const arma::ivec& model,
+                                     const arma::ivec& parent) {
+  const int d = model.n_elem;
+  std::vector<char> has_active_child(d, 0);
+  for (int j = 0; j < d; j++)
+    if (model(j) == 1 && parent(j) > 0) has_active_child[parent(j) - 1] = 1;
+  std::vector<arma::uword> leaves;
+  for (int j = 0; j < d; j++)
+    if (model(j) == 1 && !has_active_child[j]) leaves.push_back(j);
+  return arma::uvec(leaves);
+}
+
+// Hyperparameters of the Beta prior on the inclusion probability shared by the
+// nodes of each level, pi_l ~ Beta(alpha_l, beta_l), l = 1, ..., n_levels.
+// With adaptive_levels the prior mean decays with the depth,
+// alpha_l = kappa exp(-tau l), beta_l = kappa (1 - exp(-tau l)); otherwise every
+// level gets Beta(alpha0, beta0).
+static void level_prior_cpp(int n_levels, bool adaptive_levels,
+                            double tau, double kappa,
+                            double alpha0, double beta0,
+                            arma::vec& a_lvl, arma::vec& b_lvl) {
+  a_lvl.set_size(n_levels);
+  b_lvl.set_size(n_levels);
+  for (int l = 1; l <= n_levels; l++) {
+    if (adaptive_levels) {
+      const double m = std::exp(-tau * (double)l);
+      a_lvl(l - 1) = kappa * m;
+      b_lvl(l - 1) = kappa * (1.0 - m);
+    } else {
+      a_lvl(l - 1) = alpha0;
+      b_lvl(l - 1) = beta0;
+    }
+  }
+  if (arma::any(a_lvl <= 0.0) || arma::any(b_lvl <= 0.0))
+    Rcpp::stop("the Beta prior of the level inclusion probabilities needs "
+               "positive parameters (check tau > 0 and kappa > 0).");
+}
+
+// Log prior of a tree given the level probabilities: every node whose parent is
+// active (or that hangs from the root) contributes Bern(pi_l) with l its depth;
+// a node whose parent is inactive must be inactive (delta_0), otherwise the
+// tree is not valid and gets probability zero.
+static double log_prior_tree_cpp(const arma::ivec& model,
+                                 const arma::vec&  pi_lvl,
+                                 const arma::ivec& parent,
+                                 const arma::ivec& depth) {
+  const int d = model.n_elem;
+  double lp = 0.0;
+  for (int j = 0; j < d; j++) {
+    const int par = parent(j);
+    const bool parent_on = (par == -1) || (model(par - 1) == 1);
+    if (!parent_on) {
+      if (model(j) == 1) return R_NegInf;
+      continue;
+    }
+    const double p = pi_lvl(depth(j) - 1);
+    lp += (model(j) == 1) ? std::log(p) : std::log1p(-p);
+  }
+  return lp;
+}
+
+// Gibbs update of the level probabilities. pi_l only enters the Bernoulli terms
+// of the nodes at depth l whose parent is active, so its full conditional is
+// Beta(alpha_l + successes, beta_l + failures) over those nodes; the nodes with
+// an inactive parent do not depend on pi_l and are not counted. The draw is
+// kept away from exactly 0 and 1 only to avoid log(0) in floating point.
+static void update_pi_levels_cpp(const arma::ivec& model,
+                                 const arma::ivec& parent,
+                                 const arma::ivec& depth,
+                                 const arma::vec&  a_lvl,
+                                 const arma::vec&  b_lvl,
+                                 arma::vec&        pi_lvl) {
+  const int n_levels = a_lvl.n_elem;
+  arma::vec succ(n_levels, arma::fill::zeros), fail(n_levels, arma::fill::zeros);
+  for (int j = 0; j < (int)model.n_elem; j++) {
+    const int par = parent(j);
+    if (par != -1 && model(par - 1) == 0) continue;
+    if (model(j) == 1) succ(depth(j) - 1) += 1.0;
+    else               fail(depth(j) - 1) += 1.0;
+  }
+  for (int l = 0; l < n_levels; l++) {
+    const double draw = R::rbeta(a_lvl(l) + succ(l), b_lvl(l) + fail(l));
+    pi_lvl(l) = std::min(std::max(draw, 1e-300), 1.0 - 1e-16);
+  }
+}
+
+// Log ratio of the proposal probabilities, log q(gamma | gamma') - log q(gamma' | gamma),
+// for a single-node split (do_add) or merge. The move type is chosen with
+// probability p_add (split) or 1 - p_add (merge), unless only one type is
+// available, in which case it is chosen with probability one; the node is then
+// drawn uniformly among the eligible ones.
+static double log_proposal_ratio_cpp(bool do_add,
+                                     int nadd_curr, int ndel_curr, double padd_curr,
+                                     int nadd_prop, int ndel_prop, double padd_prop) {
+  const bool forced_curr = (nadd_curr == 0 || ndel_curr == 0);
+  const bool forced_prop = (nadd_prop == 0 || ndel_prop == 0);
+  const double type_fwd = forced_curr ? 1.0 : (do_add ? padd_curr : 1.0 - padd_curr);
+  const double type_rev = forced_prop ? 1.0 : (do_add ? 1.0 - padd_prop : padd_prop);
+  const double n_fwd = do_add ? nadd_curr : ndel_curr;
+  const double n_rev = do_add ? ndel_prop : nadd_prop;
+  if (n_rev <= 0.0 || type_rev <= 0.0) return R_NegInf;   // move not reversible
+  return (std::log(type_rev) - std::log(n_rev)) - (std::log(type_fwd) - std::log(n_fwd));
 }
 
 
@@ -108,41 +240,6 @@ static arma::ivec current_model_cpp(const arma::imat& A) {
   for (int j = 0; j < d; j++)
     res(j) = (arma::sum(A.col(j)) > 0) ? 1 : 0;
   return res;
-}
-
-// Returns the binary vector of the nodes that are leaves of the current tree.
-static arma::ivec current_model_leaf_cpp(const arma::imat& A) {
-  int n_row = A.n_rows;
-  int n_col = A.n_cols;
-
-  arma::ivec leaves(n_col, arma::fill::zeros);
-
-  for (int i = 0; i < n_row; i++) {
-    for (int j = 0; j < n_col; j++) {
-      if (A(i, j) == 1) {
-        leaves(j) = 1;
-        break;
-      }
-    }
-  }
-  return leaves;
-}
-
-
-// Returns the parent of a node, or -1 if the node has no parent in the fixed tree.
-static int get_parent_cpp(const arma::imat& M, int node) {
-  int n_row = M.n_rows;
-  int n_col = M.n_cols;
-
-  for (int j = 0; j < n_col; j++) {
-    for (int i = 0; i < n_row; i++) {
-      if (M(i, j) == node) {
-        if (j == n_col - 1) return -1;
-        return M(i, j + 1);
-      }
-    }
-  }
-  return -1;
 }
 
 // Proposed tree together with the number of admissible split and merge moves
@@ -494,43 +591,6 @@ static AdaptResult adaptiveMoves_cpp(const arma::imat& A,
 }
 
 
-// Log prior of a tree under the hierarchical inclusion prior. Returns -Inf when a
-// node is active but its parent is not, so that invalid trees get zero probability.
-static double log_prior_tree_cpp(const arma::imat& M,
-                                 const arma::ivec& model,
-                                 const arma::vec&  pi) {
-  int d = model.n_elem;
-  double log_prior = 0.0;
-
-  for (int j = 0; j < d; j++) {
-    int parent = get_parent_cpp(M, j + 1);
-
-    if (parent == -1) {
-      if (model(j) == 1) {
-        log_prior += std::log(pi(j));
-      } else {
-        log_prior += std::log(1.0 - pi(j));
-      }
-    } else {
-      int par_idx = parent - 1;
-
-      if (model(par_idx) == 0 && model(j) == 1)
-        return R_NegInf;
-
-      if (model(par_idx) == 1) {
-        if (model(j) == 1) {
-          log_prior += std::log(pi(j));
-        } else {
-          log_prior += std::log(1.0 - pi(j));
-        }
-      }
-    }
-  }
-
-  return log_prior;
-}
-
-
 // Log marginal likelihood of the Gaussian model, with beta and sigma integrated out
 // under a ridge prior. Handles the null model and the cases with only compositional
 // or only non compositional covariates. Returns -Inf if the Cholesky fails.
@@ -644,13 +704,6 @@ static double loglikelihood_cpp(const arma::vec& y,
   return log_sum;
 }
 
-// Draws from a Beta distribution as the ratio of two Gamma variates.
-static inline double rbeta_cpp(double a, double b) {
-  double x = R::rgamma(a, 1.0);
-  double y = R::rgamma(b, 1.0);
-  return (x + y > 0.0) ? x / (x + y) : 0.5;
-}
-
 // Draws from a multivariate normal. Uses the Cholesky factor when available and
 // falls back on the spectral decomposition otherwise.
 static arma::vec rmvnorm_cpp(const arma::vec& mu, const arma::mat& Sigma) {
@@ -692,7 +745,9 @@ Rcpp::List relativeShiftMCMC_gaussian_cpp(
     double     kappa,
     bool       adaptive_moves,
     double     lambda,
-    bool       pb
+    bool       pb,
+    bool       init_minimal = false,
+    bool       store_trees  = true
 ) {
 
   auto start = std::chrono::steady_clock::now();
@@ -711,21 +766,21 @@ Rcpp::List relativeShiftMCMC_gaussian_cpp(
   const double alpha0  = priors(4);
   const double beta0_p = priors(5);
 
+  if (N != 1)
+    Rcpp::stop("N = %d: only single-node moves (N = 1) are implemented with "
+               "the correct proposal ratio.", N);
+
   double sigma = 1.0 / R::rgamma(a_sigma, 1.0 / b_sigma);
 
-  arma::vec alpha0_vec(d), beta0_vec(d);
-  if (adaptive_levels) {
-    BetaPriorResult bp = compute_BetaPrior_nodes_cpp(M, d, tau, kappa);
-    alpha0_vec = bp.alpha;
-    beta0_vec  = bp.beta;
-  } else {
-    alpha0_vec.fill(alpha0);
-    beta0_vec.fill(beta0_p);
-  }
-
-  arma::vec pi(d);
-  for (int i = 0; i < d; i++)
-    pi(i) = rbeta_cpp(alpha0_vec(i), beta0_vec(i));
+  // Tree structure and level-specific inclusion probabilities.
+  const TreeInfo tree = tree_info_cpp(M, d);
+  const int n_levels  = tree.n_levels;
+  arma::vec a_lvl, b_lvl;
+  level_prior_cpp(n_levels, adaptive_levels, tau, kappa, alpha0, beta0_p,
+                  a_lvl, b_lvl);
+  arma::vec pi(n_levels);
+  for (int l = 0; l < n_levels; l++) pi(l) = R::rbeta(a_lvl(l), b_lvl(l));
+  pi = arma::clamp(pi, 1e-300, 1.0 - 1e-16);
 
   arma::vec theta(p_theta, arma::fill::zeros);
   if (has_Z) {
@@ -736,9 +791,12 @@ Rcpp::List relativeShiftMCMC_gaussian_cpp(
   arma::imat M_fix  = M;
   arma::imat M_curr = M;
   arma::imat A_curr = A;
+  if (init_minimal) init_minimal_tree_cpp(M_fix, A_curr, M_curr);
 
+  // The marginal likelihood and the coefficients are defined on the leaves of
+  // the current tree (Equation 2 of the paper): l indexes those leaves.
   arma::ivec model = current_model_cpp(A_curr);
-  arma::uvec l     = arma::find(model == 1);
+  arma::uvec l     = current_leaves_cpp(model, tree.parent);
   int k = (int)l.n_elem;
 
   arma::mat Xsel = X.cols(l);
@@ -789,10 +847,12 @@ Rcpp::List relativeShiftMCMC_gaussian_cpp(
     arma::vec pAccept       (num_samples, arma::fill::zeros);
     arma::vec cMove         (num_samples, arma::fill::zeros);
     arma::vec meanD         (num_samples, arma::fill::zeros);
-    arma::mat pi_out        (num_samples, d, arma::fill::zeros);
+    arma::mat pi_out        (num_samples, n_levels, arma::fill::zeros);
     arma::vec ll_out        (num_iter,    arma::fill::zeros);
-    std::vector<arma::imat> Asamples(num_samples);
-    std::vector<arma::imat> Msamples(num_samples);
+    // A and M of every saved draw (p x d each): optional, since for large trees
+    // they dominate the memory; the tree itself is always saved in model_out.
+    std::vector<arma::imat> Asamples(store_trees ? num_samples : 0);
+    std::vector<arma::imat> Msamples(store_trees ? num_samples : 0);
 
     arma::mat ypred_out;
     const bool save_pred = has_new && (p_theta == 0 || !Znew.is_empty());
@@ -814,98 +874,81 @@ Rcpp::List relativeShiftMCMC_gaussian_cpp(
         metric = ent.metric;
       }
 
-      bool do_add;
-      if      (numDelete_curr == 0) do_add = true;
-      else if (numAdd_curr    == 0) do_add = false;
-      else                          do_add = (arma::randu() < pAdd);
+      // Tree move. A trivial tree with no split and no merge available is left
+      // unchanged; otherwise the move type is forced when only one is available.
+      bool   do_add   = false;
+      double acc_prob = 0.0;
+      if (numAdd_curr > 0 || numDelete_curr > 0) {
+        if      (numDelete_curr == 0) do_add = true;
+        else if (numAdd_curr    == 0) do_add = false;
+        else                          do_add = (arma::randu() < pAdd);
 
-      MoveResult res = move_tree_cpp(A_curr, M_curr, M_fix, N, do_add);
-      arma::imat A_prop   = res.A_prop;
-      arma::imat M_prop   = res.M_prop;
-      int numAdd_prop     = res.numAdd_prop;
-      int numDelete_prop  = res.numDelete_prop;
-      numAdd_curr         = res.numAdd_curr;
-      numDelete_curr      = res.numDelete_curr;
+        MoveResult res = move_tree_cpp(A_curr, M_curr, M_fix, N, do_add);
+        arma::imat A_prop   = res.A_prop;
+        arma::imat M_prop   = res.M_prop;
+        int numAdd_prop     = res.numAdd_prop;
+        int numDelete_prop  = res.numDelete_prop;
+        numAdd_curr         = res.numAdd_curr;
+        numDelete_curr      = res.numDelete_curr;
 
-      arma::ivec proposemodel = current_model_cpp(A_prop);
+        arma::ivec proposemodel = current_model_cpp(A_prop);
 
-      double proposal_ratio = 1.0;
-      double metric_prop    = 0.0;
-      if (adaptive_moves) {
-        AdaptResult ent_prop = adaptiveMoves_cpp(A_prop, M_prop, lambda);
-        double pAdd_prop = ent_prop.add;
-        metric_prop      = ent_prop.metric;
-        if (pAdd > 0.0 && pAdd < 1.0 && pAdd_prop > 0.0 && pAdd_prop < 1.0) {
-          proposal_ratio = do_add ? (1.0 - pAdd_prop) / pAdd
-          : pAdd_prop / (1.0 - pAdd);
+        double pAdd_prop   = 0.5;
+        double metric_prop = 0.0;
+        if (adaptive_moves) {
+          AdaptResult ent_prop = adaptiveMoves_cpp(A_prop, M_prop, lambda);
+          pAdd_prop   = ent_prop.add;
+          metric_prop = ent_prop.metric;
+        }
+        const double log_q_ratio = log_proposal_ratio_cpp(
+          do_add, numAdd_curr, numDelete_curr, pAdd,
+          numAdd_prop, numDelete_prop, pAdd_prop);
+
+        arma::uvec newl    = current_leaves_cpp(proposemodel, tree.parent);
+        int        newk    = (int)newl.n_elem;
+        arma::mat  Xselnew = (newk > 0) ? arma::mat(X.cols(newl))
+          : arma::mat(n, 0, arma::fill::zeros);
+
+        double log_prior_ratio =
+          log_prior_tree_cpp(proposemodel, pi, tree.parent, tree.depth) -
+          log_prior_tree_cpp(model,        pi, tree.parent, tree.depth);
+
+        // The proposal ratio is added here, so accept_standard_cpp receives
+        // r21 = r12 = 1.
+        double acceptMH = accept_standard_cpp(
+          Xsel, Xselnew, Z,
+          c_beta, c_theta,
+          y,
+          1.0, 1.0,
+          a_sigma, b_sigma, n,
+          log_prior_ratio,
+          gprior, g
+        ) + log_q_ratio;
+
+        acc_prob = std::exp(std::min(acceptMH, 0.0));
+        double u = arma::randu();
+
+        if (u < acc_prob) {
+          model          = proposemodel;
+          Xsel           = Xselnew;
+          k              = newk;
+          l              = newl;
+          betmodelac++;
+          A_curr         = A_prop;
+          M_curr         = M_prop;
+          numDelete_curr = numDelete_prop;
+          numAdd_curr    = numAdd_prop;
+          if (adaptive_moves) metric = metric_prop;
         }
       }
 
-      double r12 = 1.0 / (double)(do_add ? numAdd_curr    : numDelete_curr);
-      double r21 = 1.0 / (double)(do_add ? numDelete_prop : numAdd_prop);
+      update_pi_levels_cpp(model, tree.parent, tree.depth, a_lvl, b_lvl, pi);
 
-      arma::uvec newl  = arma::find(proposemodel == 1);
-      int        newk  = (int)newl.n_elem;
-      arma::mat  Xselnew = (newk > 0) ? arma::mat(X.cols(newl))
-        : arma::mat(n, 0, arma::fill::zeros);
-
-      double log_prior_old   = log_prior_tree_cpp(M_fix, model,        pi);
-      double log_prior_new   = log_prior_tree_cpp(M_fix, proposemodel, pi);
-      double log_prior_ratio = log_prior_new - log_prior_old;
-
-      double acceptMH = accept_standard_cpp(
-        Xsel, Xselnew, Z,
-        c_beta, c_theta,
-        y,
-        r21, r12,
-        a_sigma, b_sigma, n,
-        log_prior_ratio,
-        gprior, g
-      );
-
-      if (proposal_ratio != 1.0)
-        acceptMH += std::log(proposal_ratio);
-
-      double acc_prob = std::exp(std::min(acceptMH, 700.0));
-      double u        = arma::randu();
-
-      if (u <= acc_prob) {
-        model          = proposemodel;
-        Xsel           = Xselnew;
-        k              = newk;
-        l              = newl;
-        betmodelac++;
-        A_curr         = A_prop;
-        M_curr         = M_prop;
-        numDelete_curr = numDelete_prop;
-        numAdd_curr    = numAdd_prop;
-        if (adaptive_moves) metric = metric_prop;
-      }
-
-      for (int i = 0; i < d; i++) {
-        int parent = get_parent_cpp(M_fix, i + 1);
-        double alpha_post, beta_post;
-
-        if (parent == -1) {
-          alpha_post = alpha0_vec(i) + (double)model(i);
-          beta_post  = beta0_vec(i)  + 1.0 - (double)model(i);
-        } else {
-          int par_idx = parent - 1;
-          if (model(par_idx) == 0) {
-            alpha_post = alpha0_vec(i);
-            beta_post  = beta0_vec(i) + 1.0;
-          } else {
-            alpha_post = alpha0_vec(i) + (double)model(i);
-            beta_post  = beta0_vec(i)  + 1.0 - (double)model(i);
-          }
-        }
-        double pi_new = rbeta_cpp(alpha_post, beta_post);
-        pi(i) = std::min(std::max(pi_new, 0.001), 0.999);
-      }
-
-      arma::ivec leaf_model = current_model_leaf_cpp(A_curr);
-      arma::uvec l_leaf     = arma::find(leaf_model == 1);
-      int        k_leaf     = (int)l_leaf.n_elem;
+      // Coefficients on the leaves of the current tree.
+      const arma::uvec& l_leaf = l;
+      const int         k_leaf = k;
+      arma::ivec leaf_model(d, arma::fill::zeros);
+      for (arma::uword j = 0; j < l_leaf.n_elem; j++) leaf_model(l_leaf(j)) = 1;
 
       arma::vec beta_temp;
 
@@ -1000,8 +1043,10 @@ Rcpp::List relativeShiftMCMC_gaussian_cpp(
         pi_out.row(it) = pi.t();
         cMove(it)      = do_add ? 1.0 : 0.0;
         pAccept(it)    = acc_prob;
-        Asamples[it]   = A_curr;
-        Msamples[it]   = M_curr;
+        if (store_trees) {
+          Asamples[it] = A_curr;
+          Msamples[it] = M_curr;
+        }
         if (adaptive_moves) meanD(it) = metric;
 
         if (save_pred && k_leaf > 0) {
@@ -1024,8 +1069,9 @@ Rcpp::List relativeShiftMCMC_gaussian_cpp(
     auto stop = std::chrono::steady_clock::now();
     auto duration = std::chrono::duration_cast<std::chrono::microseconds>(stop - start).count();
 
-    Rcpp::List A_list(num_samples), M_list(num_samples);
-    for (int s = 0; s < num_samples; s++) {
+    const int n_store = store_trees ? num_samples : 0;
+    Rcpp::List A_list(n_store), M_list(n_store);
+    for (int s = 0; s < n_store; s++) {
       A_list[s] = Rcpp::wrap(Asamples[s]);
       M_list[s] = Rcpp::wrap(Msamples[s]);
     }
@@ -1036,7 +1082,9 @@ Rcpp::List relativeShiftMCMC_gaussian_cpp(
       Rcpp::Named("beta")            = beta_out,
       Rcpp::Named("theta")           = has_Z ? Rcpp::wrap(theta_out) : R_NilValue,
       Rcpp::Named("sigma")           = sigma_out,
-      Rcpp::Named("pi")              = pi_out,
+      Rcpp::Named("pi")              = pi_out,      // one column per level, depth 1..L
+      Rcpp::Named("level")           = tree.depth,  // depth of every node, 1 = child of the root
+      Rcpp::Named("parent")          = tree.parent, // parent of every node, -1 = child of the root
       Rcpp::Named("ypred")           = save_pred ? Rcpp::wrap(ypred_out) : R_NilValue,
       Rcpp::Named("move")            = cMove,
       Rcpp::Named("accept")          = pAccept,
@@ -1061,26 +1109,6 @@ Rcpp::List relativeShiftMCMC_gaussian_cpp(
 static arma::vec rpg_fast_cpp(int n, const arma::vec& eta, Rcpp::Function& rpg_func) {
   Rcpp::NumericVector result = rpg_func(n, 1.0, Rcpp::wrap(eta));
   return Rcpp::as<arma::vec>(result);
-}
-
-// Same as log_prior_tree_cpp, with the parents precomputed once outside the loop.
-static double log_prior_tree_fast_cpp(const arma::ivec& model,
-                                      const arma::vec&  pi,
-                                      const arma::ivec& parents) {
-  int d = model.n_elem;
-  double log_prior = 0.0;
-  for (int j = 0; j < d; j++) {
-    int parent = parents(j);
-    if (parent == -1) {
-      log_prior += (model(j) == 1) ? std::log(pi(j)) : std::log(1.0 - pi(j));
-    } else {
-      int par_idx = parent - 1;
-      if (model(par_idx) == 0 && model(j) == 1) return R_NegInf;
-      if (model(par_idx) == 1)
-        log_prior += (model(j) == 1) ? std::log(pi(j)) : std::log(1.0 - pi(j));
-    }
-  }
-  return log_prior;
 }
 
 // Log marginal likelihood of the logistic model conditional on the Polya-Gamma
@@ -1175,7 +1203,8 @@ Rcpp::List relativeShiftMCMC_binary_cpp(
     double          lambda,
     bool            details,
     bool            pb,
-    Rcpp::Function  rpg_func
+    Rcpp::Function  rpg_func,
+    bool            init_minimal = false
 ) {
   auto start = std::chrono::steady_clock::now();
 
@@ -1191,19 +1220,19 @@ Rcpp::List relativeShiftMCMC_binary_cpp(
   const double alpha0  = priors(2);
   const double beta0_p = priors(3);
 
-  arma::vec alpha0_vec(d), beta0_vec(d);
-  if (adaptive_levels) {
-    BetaPriorResult bp = compute_BetaPrior_nodes_cpp(M, d, tau, kappa);
-    alpha0_vec = bp.alpha;
-    beta0_vec  = bp.beta;
-  } else {
-    alpha0_vec.fill(alpha0);
-    beta0_vec.fill(beta0_p);
-  }
+  if (N != 1)
+    Rcpp::stop("N = %d: only single-node moves (N = 1) are implemented with "
+               "the correct proposal ratio.", N);
 
-  arma::vec pi(d);
-  for (int i = 0; i < d; i++)
-    pi(i) = rbeta_cpp(alpha0_vec(i), beta0_vec(i));
+  // Tree structure and level-specific inclusion probabilities.
+  const TreeInfo tree = tree_info_cpp(M, d);
+  const int n_levels  = tree.n_levels;
+  arma::vec a_lvl, b_lvl;
+  level_prior_cpp(n_levels, adaptive_levels, tau, kappa, alpha0, beta0_p,
+                  a_lvl, b_lvl);
+  arma::vec pi(n_levels);
+  for (int l = 0; l < n_levels; l++) pi(l) = R::rbeta(a_lvl(l), b_lvl(l));
+  pi = arma::clamp(pi, 1e-300, 1.0 - 1e-16);
 
   arma::vec theta(p_theta, arma::fill::zeros);
   if (has_Z)
@@ -1213,9 +1242,12 @@ Rcpp::List relativeShiftMCMC_binary_cpp(
   arma::imat M_fix  = M;
   arma::imat M_curr = M;
   arma::imat A_curr = A;
+  if (init_minimal) init_minimal_tree_cpp(M_fix, A_curr, M_curr);
 
+  // The marginal likelihood and the coefficients are defined on the leaves of
+  // the current tree (Equation 2 of the paper): l indexes those leaves.
   arma::ivec model = current_model_cpp(A_curr);
-  arma::uvec l     = arma::find(model == 1);
+  arma::uvec l     = current_leaves_cpp(model, tree.parent);
   int k_model      = (int)l.n_elem;
 
   arma::vec beta(d, arma::fill::zeros);
@@ -1240,9 +1272,6 @@ Rcpp::List relativeShiftMCMC_binary_cpp(
       std::pow(10, std::floor(std::log10(num_iter)) - 1)));
   if (pb) Rcpp::Rcout << "\033[1;34mStarting MCMC...\033[0m\n";
 
-  arma::ivec parents(d);
-  for (int i = 0; i < d; i++)
-    parents(i) = get_parent_cpp(M_fix, i + 1);
 
   int num_samples = 0;
   for (int t = 1; t <= num_iter; t++)
@@ -1251,7 +1280,7 @@ Rcpp::List relativeShiftMCMC_binary_cpp(
     arma::mat model_out (num_samples, d, arma::fill::zeros);
     arma::mat beta_out  (num_samples, d, arma::fill::zeros);
     arma::mat theta_out (num_samples, std::max(p_theta, 1), arma::fill::zeros);
-    arma::mat pi_out    (num_samples, d, arma::fill::zeros);
+    arma::mat pi_out    (num_samples, n_levels, arma::fill::zeros);
     arma::vec pAccept   (num_samples, arma::fill::zeros);
     arma::vec cMove     (num_samples, arma::fill::zeros);
     arma::vec meanD     (num_samples, arma::fill::zeros);
@@ -1281,86 +1310,73 @@ Rcpp::List relativeShiftMCMC_binary_cpp(
         metric = ent.metric;
       }
 
-      bool do_add;
-      if      (numDelete_curr == 0) do_add = true;
-      else if (numAdd_curr    == 0) do_add = false;
-      else                          do_add = (Rcpp::runif(1)[0] < pAdd);
+      // Tree move. A trivial tree with no split and no merge available is left
+      // unchanged; otherwise the move type is forced when only one is available.
+      bool   do_add   = false;
+      double acc_prob = 0.0;
+      if (numAdd_curr > 0 || numDelete_curr > 0) {
+        if      (numDelete_curr == 0) do_add = true;
+        else if (numAdd_curr    == 0) do_add = false;
+        else                          do_add = (Rcpp::runif(1)[0] < pAdd);
 
-      MoveResult res = move_tree_cpp(A_curr, M_curr, M_fix, N, do_add);
-      arma::imat A_prop  = res.A_prop;
-      arma::imat M_prop  = res.M_prop;
-      int numAdd_prop    = res.numAdd_prop;
-      int numDelete_prop = res.numDelete_prop;
-      numAdd_curr        = res.numAdd_curr;
-      numDelete_curr     = res.numDelete_curr;
+        MoveResult res = move_tree_cpp(A_curr, M_curr, M_fix, N, do_add);
+        arma::imat A_prop  = res.A_prop;
+        arma::imat M_prop  = res.M_prop;
+        int numAdd_prop    = res.numAdd_prop;
+        int numDelete_prop = res.numDelete_prop;
+        numAdd_curr        = res.numAdd_curr;
+        numDelete_curr     = res.numDelete_curr;
 
-      arma::ivec proposemodel = current_model_cpp(A_prop);
-      arma::uvec newl         = arma::find(proposemodel == 1);
-      int        newk         = (int)newl.n_elem;
-      arma::mat  Xselnew      = (newk > 0) ? arma::mat(X.cols(newl))
-        : arma::mat(n, 0);
+        arma::ivec proposemodel = current_model_cpp(A_prop);
+        arma::uvec newl         = current_leaves_cpp(proposemodel, tree.parent);
+        int        newk         = (int)newl.n_elem;
+        arma::mat  Xselnew      = (newk > 0) ? arma::mat(X.cols(newl))
+          : arma::mat(n, 0);
 
-      double proposal_ratio = 1.0;
-      double metric_prop    = 0.0;
-      if (adaptive_moves) {
-        AdaptResult ent_prop = adaptiveMoves_cpp(A_prop, M_prop, lambda);
-        double pAdd_prop = ent_prop.add;
-        metric_prop      = ent_prop.metric;
-        if (pAdd > 0.0 && pAdd < 1.0 && pAdd_prop > 0.0 && pAdd_prop < 1.0)
-          proposal_ratio = do_add ? (1.0 - pAdd_prop) / pAdd
-        : pAdd_prop / (1.0 - pAdd);
-      }
-
-      double r12 = 1.0 / (double)(do_add ? numAdd_curr    : numDelete_curr);
-      double r21 = 1.0 / (double)(do_add ? numDelete_prop : numAdd_prop);
-
-      double lp_old = log_prior_tree_fast_cpp(model,        pi, parents);
-      double lp_new = log_prior_tree_fast_cpp(proposemodel, pi, parents);
-
-      double acceptMH = accept_binary_cpp(
-        Xsel, Xselnew,
-        c_beta, kappa_pg,
-        r21, r12,
-        lp_new - lp_old,
-        omega_pg,
-        Z, theta, has_Z
-      );
-
-      if (proposal_ratio != 1.0) acceptMH += std::log(proposal_ratio);
-      double acc_prob = std::exp(std::min(acceptMH, 700.0));
-      double u        = Rcpp::runif(1)[0];
-
-      if (u <= acc_prob) {
-        model          = proposemodel;
-        Xsel           = Xselnew;
-        k_model        = newk;
-        l              = newl;
-        betmodelac++;
-        A_curr         = A_prop;
-        M_curr         = M_prop;
-        numDelete_curr = numDelete_prop;
-        numAdd_curr    = numAdd_prop;
-        if (adaptive_moves) metric = metric_prop;
-      }
-
-      for (int i = 0; i < d; i++) {
-        int parent = parents(i);
-        double ap, bp;
-        if (parent == -1) {
-          ap = alpha0_vec(i) + (double)model(i);
-          bp = beta0_vec(i)  + 1.0 - (double)model(i);
-        } else {
-          int par_idx = parent - 1;
-          if (model(par_idx) == 0) {
-            ap = alpha0_vec(i);
-            bp = beta0_vec(i) + 1.0;
-          } else {
-            ap = alpha0_vec(i) + (double)model(i);
-            bp = beta0_vec(i)  + 1.0 - (double)model(i);
-          }
+        double pAdd_prop   = 0.5;
+        double metric_prop = 0.0;
+        if (adaptive_moves) {
+          AdaptResult ent_prop = adaptiveMoves_cpp(A_prop, M_prop, lambda);
+          pAdd_prop   = ent_prop.add;
+          metric_prop = ent_prop.metric;
         }
-        pi(i) = std::min(std::max(rbeta_cpp(ap, bp), 0.001), 0.999);
+        const double log_q_ratio = log_proposal_ratio_cpp(
+          do_add, numAdd_curr, numDelete_curr, pAdd,
+          numAdd_prop, numDelete_prop, pAdd_prop);
+
+        double lp_ratio =
+          log_prior_tree_cpp(proposemodel, pi, tree.parent, tree.depth) -
+          log_prior_tree_cpp(model,        pi, tree.parent, tree.depth);
+
+        // The proposal ratio is added here, so accept_binary_cpp receives
+        // r21 = r12 = 1.
+        double acceptMH = accept_binary_cpp(
+          Xsel, Xselnew,
+          c_beta, kappa_pg,
+          1.0, 1.0,
+          lp_ratio,
+          omega_pg,
+          Z, theta, has_Z
+        ) + log_q_ratio;
+
+        acc_prob = std::exp(std::min(acceptMH, 0.0));
+        double u = Rcpp::runif(1)[0];
+
+        if (u < acc_prob) {
+          model          = proposemodel;
+          Xsel           = Xselnew;
+          k_model        = newk;
+          l              = newl;
+          betmodelac++;
+          A_curr         = A_prop;
+          M_curr         = M_prop;
+          numDelete_curr = numDelete_prop;
+          numAdd_curr    = numAdd_prop;
+          if (adaptive_moves) metric = metric_prop;
+        }
       }
+
+      update_pi_levels_cpp(model, tree.parent, tree.depth, a_lvl, b_lvl, pi);
 
       int k_active = k_model;
       arma::vec beta_temp(k_active > 0 ? k_active : 1, arma::fill::zeros);
@@ -1492,7 +1508,9 @@ Rcpp::List relativeShiftMCMC_binary_cpp(
         Rcpp::Named("model")           = model_out,
         Rcpp::Named("beta")            = beta_out,
         Rcpp::Named("theta")           = has_Z ? Rcpp::wrap(theta_out) : R_NilValue,
-        Rcpp::Named("pi")              = pi_out,
+        Rcpp::Named("pi")              = pi_out,      // one column per level, depth 1..L
+        Rcpp::Named("level")           = tree.depth,  // depth of every node, 1 = child of the root
+        Rcpp::Named("parent")          = tree.parent, // parent of every node, -1 = child of the root
         Rcpp::Named("ypred")           = save_pred ? Rcpp::wrap(ypred_out) : R_NilValue,
         Rcpp::Named("move")            = cMove,
         Rcpp::Named("accept")          = pAccept,
