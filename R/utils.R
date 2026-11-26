@@ -1189,19 +1189,18 @@ compute_auc <- function(FPR, TPR) {
 }
 
 #' level_prior
-#' Prior on the level-specific inclusion probabilities, as implemented in
-#' MCMC.cpp. All the nodes at depth l (l = 1 for the children of the root) share
-#' one inclusion probability pi_l ~ Beta(kappa exp(-tau l), kappa (1 - exp(-tau l))),
-#' with prior mean exp(-tau l). Requires an uncompacted node index matrix (every
-#' node in a single column, leaves in the first column, root removed), as the
-#' sampler does. Useful to report or check the hyperparameters.
+#' Prior inclusion probabilities by depth, as implemented in MCMC.cpp: every
+#' node at depth l (l = 1 for the children of the root) whose parent is active
+#' is included with probability exp(-tau l) (node-specific inclusion
+#' probability integrated out). Requires an uncompacted node index matrix
+#' (every node in a single column, leaves in the first column, root removed),
+#' as the sampler does. Useful to report or check the hyperparameters.
 #' @param M: node index matrix, root column removed
-#' @param tau: decay rate across levels; tau = -log(p0) / l_max gives prior mean
-#'   p0 at the deepest level
-#' @param kappa: concentration kappa_0 of the Beta prior
-#' @return list with the depth of every node and, for every level, the two Beta
-#'   parameters and the prior mean
-level_prior <- function(M, tau, kappa) {
+#' @param tau: decay rate across levels; tau = -log(p0) / l_max gives prior
+#'   inclusion probability p0 at the deepest level
+#' @return list with the depth of every node and, for every level, the number
+#'   of nodes and the prior inclusion probability
+level_prior <- function(M, tau) {
   L <- ncol(M)
   depth <- integer(max(M))
   for (j in seq_len(L)) depth[M[, j]] <- L - j + 1L
@@ -1209,7 +1208,7 @@ level_prior <- function(M, tau, kappa) {
   m <- exp(-tau * l)
   list(node_depth = depth,
        levels = data.frame(level = l, n_nodes = tabulate(depth, L),
-                           alpha = kappa * m, beta = kappa * (1 - m), prior_mean = m))
+                           prior_incl = m))
 }
 
 #' run_multiple_chains
@@ -1217,7 +1216,7 @@ level_prior <- function(M, tau, kappa) {
 #' samplerCpp.R) on the SAME data, half of them started from the minimal tree
 #' (only the children of the root active) and half from the full tree, and
 #' returns convergence diagnostics: R-hat of the log-likelihood, of sigma^2
-#' (Gaussian) and of the level probabilities, and the agreement of the
+#' (Gaussian) and of the number of active nodes, and the agreement of the
 #' tree-constrained posterior probabilities of inclusion (TCPPI) between chains.
 #' Chains on different train/test splits target different posteriors and must
 #' not be used for R-hat. MCMC.cpp must be compiled with Rcpp::sourceCpp() and
@@ -1226,7 +1225,7 @@ level_prior <- function(M, tau, kappa) {
 #' @param n_chains: number of chains (even: half from each starting tree)
 #' @param seed: base seed, offset by the chain index
 #' @param ...: arguments passed to BRS_Gaussian or BRS_Binary (y, X, Z, A, M,
-#'   priors, num_iter, num_burn, num_thin, tau, kappa, ...); init_minimal is
+#'   priors, num_iter, num_burn, num_thin, tau, ...); init_minimal is
 #'   set by this function
 #' @return list with the chains and the diagnostics
 run_multiple_chains <- function(family, n_chains = 4, seed = 1, ...) {
@@ -1243,8 +1242,7 @@ run_multiple_chains <- function(family, n_chains = 4, seed = 1, ...) {
   diag <- list(
     acceptance = sapply(chains, `[[`, "acceptance_rate"),
     rhat_loglik = compute_rhat(lapply(chains, function(ch) ch$ll[keep])),
-    rhat_pi = sapply(seq_len(ncol(chains[[1]]$pi)), function(l)
-      compute_rhat(lapply(chains, function(ch) ch$pi[, l]))),
+    rhat_n_active = compute_rhat(lapply(chains, function(ch) rowSums(ch$model))),
     tcppi_max_abs_diff = max(apply(tcppi, 1, function(v) diff(range(v)))),
     tcppi_mean_abs_diff_minimal_vs_full =
       mean(abs(rowMeans(tcppi[, starts, drop = FALSE]) -

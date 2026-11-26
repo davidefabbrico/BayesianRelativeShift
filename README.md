@@ -52,8 +52,7 @@ fit <- BRS_Gaussian(
   num_burn = 5000,
   num_thin = 5,
   Xnew     = dat$xtest %*% dat$A,
-  tau      = -log(0.15) / ncol(M),     # prior mean 0.15 at the deepest level
-  kappa    = nrow(M) / length(unique(as.vector(M[, -1]))),
+  tau      = -log(0.15) / ncol(M),     # inclusion probability 0.15 at the deepest level
   adaptive_moves = FALSE
 )
 ```
@@ -86,7 +85,7 @@ fit <- BRS_Binary(
 | `N` | number of nodes involved in a split or merge move; must be 1 |
 | `num_iter`, `num_burn`, `num_thin` | length of the chain, burn-in and thinning |
 | `Xnew`, `Znew` | optional test matrices, for out-of-sample prediction |
-| `adaptive_levels`, `tau`, `kappa` | depth-dependent prior: the nodes at depth l share the inclusion probability pi_l ~ Beta(kappa exp(-tau l), kappa (1 - exp(-tau l))), l = 1 for the children of the root |
+| `adaptive_levels`, `tau` | depth-dependent prior: every node at depth l whose parent is active is included with probability exp(-tau l), l = 1 for the children of the root (node-specific inclusion probabilities with prior mean exp(-tau l), integrated out) |
 | `init_minimal` | start the chain from the coarsest tree (only the children of the root active) instead of the full tree |
 | `store_trees` | keep `A` and `M` of every saved draw (Gaussian only; `FALSE` for large trees) |
 | `adaptive_moves`, `lambda` | adaptive split and merge probabilities |
@@ -97,8 +96,8 @@ fit <- BRS_Binary(
 Both functions return a list with the posterior draws of the visited trees (`model`, one
 column per node), of the regression coefficients on the leaves of the current tree
 (`beta`; the coefficient of the original leaf i is `(A %*% beta)[i]`), of the
-non-compositional coefficients (`theta`), of the level inclusion probabilities (`pi`, one
-column per level), and, in the Gaussian case, of the error variance (`sigma`). `level`
+non-compositional coefficients (`theta`) and, in the Gaussian case, of the error variance
+(`sigma`). `prior_incl` gives the prior inclusion probability by depth; `level`
 and `parent` give the depth and the parent of every node. The Gaussian sampler also returns
 the matrices `M` and `A` of every saved draw when `store_trees = TRUE`. The accepted moves
 are in `move` and `accept`, the log-likelihood trace in `ll` and the out-of-sample
@@ -109,8 +108,8 @@ predictions in `ypred` when a test set is supplied.
 The package also provides helpers used in the paper, among them `gendata_scenario` for
 simulating compositional data with a taxonomy, `matnode` and `expmat` for building `M` and
 `A` from a taxonomy table (note: the trimming of single-child nodes in `matnode` is not
-reliable; use trees without compaction), `level_prior` for the prior on the level
-probabilities, `run_multiple_chains` for convergence diagnostics on chains started from
+reliable; use trees without compaction), `level_prior` for the prior inclusion
+probabilities by depth, `run_multiple_chains` for convergence diagnostics on chains started from
 the minimal and the full tree, `hierarchical_mppi_threshold` for summarising the selected tree
 through the tree-constrained posterior probabilities of inclusion, `tree_plot` and
 `tree_plot_minimal` for visualising it, and `confusion_matrix`, `sel_met` and
