@@ -140,44 +140,110 @@ static arma::uvec current_leaves_cpp(const arma::ivec& model,
   return arma::uvec(leaves);
 }
 
-// Prior inclusion probability of a node at each depth l = 1, ..., n_levels
-// (depth counted from the root). Every node has its own inclusion probability
-// pi_j with prior mean m_l; since each pi_j enters only the Bernoulli term of its
-// node, integrating it out leaves gamma_j | parent active ~ Bern(m_l), and only
-// the mean matters. With adaptive_levels m_l = exp(-tau l); otherwise every depth
-// gets m = alpha0 / (alpha0 + beta0).
-static arma::vec level_incl_prob_cpp(int n_levels, bool adaptive_levels,
-                                     double tau, double alpha0, double beta0) {
-  arma::vec m(n_levels);
-  for (int l = 1; l <= n_levels; l++)
-    m(l - 1) = adaptive_levels ? std::exp(-tau * (double)l) : alpha0 / (alpha0 + beta0);
-  if (arma::any(m <= 0.0) || arma::any(m >= 1.0))
-    Rcpp::stop("the prior inclusion probabilities must lie in (0, 1) "
-               "(check tau > 0, or alpha0 > 0 and beta0 > 0).");
-  return m;
+// Prior on the subtree: level-shared splitting probabilities.
+// A split of an active node v (all the children of v become active) is a single
+// Bernoulli event. Its probability depends on the level that the split opens, the
+// depth l = depth(v) + 1 of the children, and is shared by all the splits into
+// that level: s_v | pi ~ Bern(pi_l), pi_l ~ Beta(alpha_l, beta_l), as in the
+// depth-dependent splitting probabilities of Duan, Clancy and Szczesniak (2016,
+// JCGS), but random and shared within a level. The children of the root are
+// always active, so pi_1 does not enter the posterior. With adaptive_levels
+// alpha_l = kappa exp(-tau l), beta_l = kappa (1 - exp(-tau l)) (kappa_0 and tau of
+// Section 2.3, tau = -log(p0) / l_max); otherwise every level gets Beta(alpha0, beta0).
+static void level_prior_cpp(int n_levels, bool adaptive_levels,
+                            double tau, double kappa,
+                            double alpha0, double beta0,
+                            arma::vec& a_lvl, arma::vec& b_lvl) {
+  a_lvl.set_size(n_levels);
+  b_lvl.set_size(n_levels);
+  for (int l = 1; l <= n_levels; l++) {
+    if (adaptive_levels) {
+      const double m = std::exp(-tau * (double)l);
+      a_lvl(l - 1) = kappa * m;
+      b_lvl(l - 1) = kappa * (1.0 - m);
+    } else {
+      a_lvl(l - 1) = alpha0;
+      b_lvl(l - 1) = beta0;
+    }
+  }
+  if (arma::any(a_lvl <= 0.0) || arma::any(b_lvl <= 0.0))
+    Rcpp::stop("the Beta prior of the level splitting probabilities needs "
+               "positive parameters (check tau > 0 and kappa > 0, or alpha0 > 0 "
+               "and beta0 > 0).");
 }
 
-// Log prior of a tree: every node whose parent is active (or that hangs from
-// the root) contributes Bern(m_l), with m_l the prior inclusion probability of its depth;
-// a node whose parent is inactive must be inactive (delta_0), otherwise the
-// tree is not valid and gets probability zero.
-static double log_prior_tree_cpp(const arma::ivec& model,
-                                 const arma::vec&  pi_lvl,
-                                 const arma::ivec& parent,
-                                 const arma::ivec& depth) {
+// Numbers of split (succ) and unsplit (fail) active nodes, by the level l of their
+// children (index l - 1). Only the active nodes that have children in the tree
+// are counted. Returns false if the tree is not valid: an active node with an
+// inactive parent, or a node with only some of its children active.
+static bool split_counts_cpp(const arma::ivec& model,
+                             const arma::ivec& parent,
+                             const arma::ivec& depth,
+                             int n_levels,
+                             arma::vec& succ, arma::vec& fail) {
   const int d = model.n_elem;
-  double lp = 0.0;
+  std::vector<int> n_child(d, 0), n_child_on(d, 0);
   for (int j = 0; j < d; j++) {
     const int par = parent(j);
-    const bool parent_on = (par == -1) || (model(par - 1) == 1);
-    if (!parent_on) {
-      if (model(j) == 1) return R_NegInf;
+    if (par == -1) {
+      if (model(j) == 0) return false;          // children of the root: always active
       continue;
     }
-    const double p = pi_lvl(depth(j) - 1);
-    lp += (model(j) == 1) ? std::log(p) : std::log1p(-p);
+    n_child[par - 1]++;
+    if (model(j) == 1) {
+      if (model(par - 1) == 0) return false;
+      n_child_on[par - 1]++;
+    }
+  }
+  succ.zeros(n_levels);
+  fail.zeros(n_levels);
+  for (int v = 0; v < d; v++) {
+    if (model(v) == 0 || n_child[v] == 0) continue;
+    if (n_child_on[v] > 0 && n_child_on[v] < n_child[v]) return false;
+    const int l = depth(v) + 1;                 // level opened by the split
+    if (n_child_on[v] == n_child[v]) succ(l - 1) += 1.0;
+    else                             fail(l - 1) += 1.0;
+  }
+  return true;
+}
+
+// Log prior of a tree, with the level probabilities integrated out:
+// sum over levels of log B(alpha_l + S_l, beta_l + F_l) - log B(alpha_l, beta_l),
+// S_l and F_l the numbers of split and unsplit active nodes whose children are at
+// depth l; minus infinity for a tree that is not valid.
+static double log_prior_tree_cpp(const arma::ivec& model,
+                                 const arma::vec&  a_lvl,
+                                 const arma::vec&  b_lvl,
+                                 const arma::ivec& parent,
+                                 const arma::ivec& depth) {
+  const int n_levels = a_lvl.n_elem;
+  arma::vec succ, fail;
+  if (!split_counts_cpp(model, parent, depth, n_levels, succ, fail)) return R_NegInf;
+  double lp = 0.0;
+  for (int l = 0; l < n_levels; l++) {
+    if (succ(l) + fail(l) == 0.0) continue;
+    lp += R::lbeta(a_lvl(l) + succ(l), b_lvl(l) + fail(l)) - R::lbeta(a_lvl(l), b_lvl(l));
   }
   return lp;
+}
+
+// Draw of the level probabilities from their full conditional given the current
+// tree, pi_l | gamma ~ Beta(alpha_l + S_l, beta_l + F_l). The chain on the tree
+// does not use these draws (pi is integrated out in the Metropolis-Hastings
+// step); they are returned so that the posterior of pi_l can be summarised.
+static void draw_pi_levels_cpp(const arma::ivec& model,
+                               const arma::ivec& parent,
+                               const arma::ivec& depth,
+                               const arma::vec&  a_lvl,
+                               const arma::vec&  b_lvl,
+                               arma::vec&        pi_lvl) {
+  const int n_levels = a_lvl.n_elem;
+  arma::vec succ, fail;
+  if (!split_counts_cpp(model, parent, depth, n_levels, succ, fail))
+    Rcpp::stop("internal error: the current tree is not valid.");
+  pi_lvl.set_size(n_levels);
+  for (int l = 0; l < n_levels; l++)
+    pi_lvl(l) = R::rbeta(a_lvl(l) + succ(l), b_lvl(l) + fail(l));
 }
 
 // Log ratio of the proposal probabilities, log q(gamma | gamma') - log q(gamma' | gamma),
@@ -708,6 +774,7 @@ Rcpp::List relativeShiftMCMC_gaussian_cpp(
     double     g,
     bool       adaptive_levels,
     double     tau,
+    double     kappa,
     bool       adaptive_moves,
     double     lambda,
     bool       pb,
@@ -740,7 +807,9 @@ Rcpp::List relativeShiftMCMC_gaussian_cpp(
   // Tree structure and prior inclusion probability of a node at each depth.
   const TreeInfo tree = tree_info_cpp(M, d);
   const int n_levels  = tree.n_levels;
-  const arma::vec m_lvl = level_incl_prob_cpp(n_levels, adaptive_levels, tau, alpha0, beta0_p);
+  arma::vec a_lvl, b_lvl;
+  level_prior_cpp(n_levels, adaptive_levels, tau, kappa, alpha0, beta0_p, a_lvl, b_lvl);
+  arma::vec pi_lvl(n_levels, arma::fill::zeros);
 
   arma::vec theta(p_theta, arma::fill::zeros);
   if (has_Z) {
@@ -807,6 +876,7 @@ Rcpp::List relativeShiftMCMC_gaussian_cpp(
     arma::vec pAccept       (num_samples, arma::fill::zeros);
     arma::vec cMove         (num_samples, arma::fill::zeros);
     arma::vec meanD         (num_samples, arma::fill::zeros);
+    arma::mat pi_out        (num_samples, n_levels, arma::fill::zeros);
     arma::vec ll_out        (num_iter,    arma::fill::zeros);
     // A and M of every saved draw (p x d each): optional, since for large trees
     // they dominate the memory; the tree itself is always saved in model_out.
@@ -869,8 +939,8 @@ Rcpp::List relativeShiftMCMC_gaussian_cpp(
           : arma::mat(n, 0, arma::fill::zeros);
 
         double log_prior_ratio =
-          log_prior_tree_cpp(proposemodel, m_lvl, tree.parent, tree.depth) -
-          log_prior_tree_cpp(model,        m_lvl, tree.parent, tree.depth);
+          log_prior_tree_cpp(proposemodel, a_lvl, b_lvl, tree.parent, tree.depth) -
+          log_prior_tree_cpp(model,        a_lvl, b_lvl, tree.parent, tree.depth);
 
         // The proposal ratio is added here, so accept_standard_cpp receives
         // r21 = r12 = 1.
@@ -997,6 +1067,8 @@ Rcpp::List relativeShiftMCMC_gaussian_cpp(
         beta_out.row(it)       = beta.t();
         if (has_Z) theta_out.row(it) = theta.t();
         sigma_out(it)  = sigma;
+        draw_pi_levels_cpp(model, tree.parent, tree.depth, a_lvl, b_lvl, pi_lvl);
+        pi_out.row(it) = pi_lvl.t();
         cMove(it)      = do_add ? 1.0 : 0.0;
         pAccept(it)    = acc_prob;
         if (store_trees) {
@@ -1038,7 +1110,7 @@ Rcpp::List relativeShiftMCMC_gaussian_cpp(
       Rcpp::Named("beta")            = beta_out,
       Rcpp::Named("theta")           = has_Z ? Rcpp::wrap(theta_out) : R_NilValue,
       Rcpp::Named("sigma")           = sigma_out,
-      Rcpp::Named("prior_incl")      = m_lvl,       // prior inclusion probability by depth 1..L
+      Rcpp::Named("pi")              = pi_out,      // draws of the level splitting probabilities, one column per level 1..L (children depth)
       Rcpp::Named("level")           = tree.depth,  // depth of every node, 1 = child of the root
       Rcpp::Named("parent")          = tree.parent, // parent of every node, -1 = child of the root
       Rcpp::Named("ypred")           = save_pred ? Rcpp::wrap(ypred_out) : R_NilValue,
@@ -1154,6 +1226,7 @@ Rcpp::List relativeShiftMCMC_binary_cpp(
     arma::mat       Znew,
     bool            adaptive_levels,
     double          tau,
+    double          kappa,
     bool            adaptive_moves,
     double          lambda,
     bool            details,
@@ -1182,7 +1255,9 @@ Rcpp::List relativeShiftMCMC_binary_cpp(
   // Tree structure and prior inclusion probability of a node at each depth.
   const TreeInfo tree = tree_info_cpp(M, d);
   const int n_levels  = tree.n_levels;
-  const arma::vec m_lvl = level_incl_prob_cpp(n_levels, adaptive_levels, tau, alpha0, beta0_p);
+  arma::vec a_lvl, b_lvl;
+  level_prior_cpp(n_levels, adaptive_levels, tau, kappa, alpha0, beta0_p, a_lvl, b_lvl);
+  arma::vec pi_lvl(n_levels, arma::fill::zeros);
 
   arma::vec theta(p_theta, arma::fill::zeros);
   if (has_Z)
@@ -1233,6 +1308,7 @@ Rcpp::List relativeShiftMCMC_binary_cpp(
     arma::vec pAccept   (num_samples, arma::fill::zeros);
     arma::vec cMove     (num_samples, arma::fill::zeros);
     arma::vec meanD     (num_samples, arma::fill::zeros);
+    arma::mat pi_out    (num_samples, n_levels, arma::fill::zeros);
     arma::vec ll_out    (num_iter,    arma::fill::zeros);
     arma::vec mppi_model(d,           arma::fill::zeros);
 
@@ -1294,8 +1370,8 @@ Rcpp::List relativeShiftMCMC_binary_cpp(
           numAdd_prop, numDelete_prop, pAdd_prop);
 
         double lp_ratio =
-          log_prior_tree_cpp(proposemodel, m_lvl, tree.parent, tree.depth) -
-          log_prior_tree_cpp(model,        m_lvl, tree.parent, tree.depth);
+          log_prior_tree_cpp(proposemodel, a_lvl, b_lvl, tree.parent, tree.depth) -
+          log_prior_tree_cpp(model,        a_lvl, b_lvl, tree.parent, tree.depth);
 
         // The proposal ratio is added here, so accept_binary_cpp receives
         // r21 = r12 = 1.
@@ -1417,6 +1493,8 @@ Rcpp::List relativeShiftMCMC_binary_cpp(
 
         beta_out.row(it) = beta.t();
         if (has_Z) theta_out.row(it) = theta.t();
+        draw_pi_levels_cpp(model, tree.parent, tree.depth, a_lvl, b_lvl, pi_lvl);
+        pi_out.row(it) = pi_lvl.t();
         cMove(it)      = do_add ? 1.0 : 0.0;
         pAccept(it)    = acc_prob;
         if (adaptive_moves) meanD(it) = metric;
@@ -1454,7 +1532,7 @@ Rcpp::List relativeShiftMCMC_binary_cpp(
         Rcpp::Named("model")           = model_out,
         Rcpp::Named("beta")            = beta_out,
         Rcpp::Named("theta")           = has_Z ? Rcpp::wrap(theta_out) : R_NilValue,
-        Rcpp::Named("prior_incl")      = m_lvl,       // prior inclusion probability by depth 1..L
+        Rcpp::Named("pi")              = pi_out,      // draws of the level splitting probabilities, one column per level 1..L (children depth)
         Rcpp::Named("level")           = tree.depth,  // depth of every node, 1 = child of the root
         Rcpp::Named("parent")          = tree.parent, // parent of every node, -1 = child of the root
         Rcpp::Named("ypred")           = save_pred ? Rcpp::wrap(ypred_out) : R_NilValue,

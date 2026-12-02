@@ -1189,26 +1189,34 @@ compute_auc <- function(FPR, TPR) {
 }
 
 #' level_prior
-#' Prior inclusion probabilities by depth, as implemented in MCMC.cpp: every
-#' node at depth l (l = 1 for the children of the root) whose parent is active
-#' is included with probability exp(-tau l) (node-specific inclusion
-#' probability integrated out). Requires an uncompacted node index matrix
-#' (every node in a single column, leaves in the first column, root removed),
-#' as the sampler does. Useful to report or check the hyperparameters.
+#' Prior on the level splitting probabilities, as implemented in MCMC.cpp. An
+#' active node is split (all its children active) with probability pi_l, l the
+#' depth of its children (l = 1 for the children of the root, which are always
+#' active, so pi_1 does not enter the posterior); pi_l is shared by all the splits
+#' into level l and pi_l ~ Beta(kappa exp(-tau l), kappa (1 - exp(-tau l))), with
+#' prior mean exp(-tau l). Requires an uncompacted node index matrix (every node in
+#' a single column, leaves in the first column, root removed), as the sampler
+#' does. Useful to report or check the hyperparameters.
 #' @param M: node index matrix, root column removed
-#' @param tau: decay rate across levels; tau = -log(p0) / l_max gives prior
-#'   inclusion probability p0 at the deepest level
-#' @return list with the depth of every node and, for every level, the number
-#'   of nodes and the prior inclusion probability
-level_prior <- function(M, tau) {
+#' @param tau: decay rate across levels; tau = -log(p0) / l_max gives prior mean
+#'   p0 for the splits into the deepest level
+#' @param kappa: concentration kappa_0 of the Beta prior
+#' @return list with the depth of every node and, for every level l, the number
+#'   of nodes at depth l, the number of nodes whose split opens level l (internal
+#'   nodes at depth l - 1, or the root for l = 1), the two Beta parameters and the
+#'   prior mean
+level_prior <- function(M, tau, kappa) {
   L <- ncol(M)
   depth <- integer(max(M))
   for (j in seq_len(L)) depth[M[, j]] <- L - j + 1L
+  internal <- unique(as.vector(M[, -1]))
   l <- seq_len(L)
   m <- exp(-tau * l)
+  n_split <- c(1L, tabulate(depth[internal], L)[-L])
   list(node_depth = depth,
        levels = data.frame(level = l, n_nodes = tabulate(depth, L),
-                           prior_incl = m))
+                           n_splitting_nodes = n_split,
+                           alpha = kappa * m, beta = kappa * (1 - m), prior_mean = m))
 }
 
 #' run_multiple_chains
