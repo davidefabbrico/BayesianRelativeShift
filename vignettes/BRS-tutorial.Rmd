@@ -1,0 +1,297 @@
+---
+title: "Getting started with BayesianRelativeShift"
+output:
+  rmarkdown::html_vignette:
+    toc: true
+vignette: >
+  %\VignetteIndexEntry{Getting started with BayesianRelativeShift}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>", fig.width = 7, fig.height = 4.5,
+                      fig.align = "center")
+```
+
+This tutorial shows how to fit a Bayesian relative-shift (BRS) regression with
+the `BayesianRelativeShift` package: building the taxonomic tree, fitting the
+model to a continuous and to a binary response, reading the selected groups of
+taxa and their effects, checking convergence and predicting new observations.
+Everything runs on simulated data in a few seconds.
+
+## The model in a nutshell
+
+The covariates are **compositions**: for every subject, the relative
+abundances $x_{i1}, \dots, x_{ip}$ of $p$ taxa, non-negative and summing to one.
+The taxa are the leaves of a **taxonomic tree** (species within genera, genera
+within families, and so on). BRS models the response through the raw
+proportions,
+
+$$
+\eta_i = \sum_{j=1}^p x_{ij} \beta_j + z_i^\top \theta ,
+$$
+
+with $\eta_i$ the mean of a continuous response or the log-odds of a binary
+one, and $z_i$ optional non-compositional covariates (for instance clinical
+variables). Because the proportions sum to one, a single coefficient means
+nothing on its own; what is interpretable is a **relative shift**: moving
+abundance from some taxa to others changes $\eta_i$ by the difference of their
+coefficients.
+
+The key feature of BRS is that the **resolution** at which every part of the
+tree enters the model is not fixed in advance. The model selects a subtree
+$T_\gamma$: its leaves are groups of taxa that share the same coefficient. A
+whole phylum may enter as one group while, in another phylum, the model goes
+down to single genera. The subtree is selected jointly with the coefficients by
+an MCMC sampler that explores the space of subtrees through *split* moves (all
+the children of a group become separate groups) and *merge* moves (the
+inverse), so the output quantifies the uncertainty on the tree itself.
+
+## Installation
+
+```{r install, eval = FALSE}
+# install.packages("remotes")
+remotes::install_github("davidefabbrico/BayesianRelativeShift")
+```
+
+The sampler is written in C++ (`Rcpp`, `RcppArmadillo`), so a compiler
+toolchain is needed: Rtools on Windows, the Xcode command line tools on macOS.
+
+```{r load}
+library(BayesianRelativeShift)
+```
+
+## 1. The data
+
+We simulate 300 subjects and 80 species organised in 20 genera, 8 families and
+3 phyla. In real data the taxonomy table typically comes from the taxonomic
+assignment of the sequences (for instance `phyloseq::tax_table()`).
+
+```{r taxonomy}
+set.seed(2026)
+genus_of_species <- rep(1:20, times = c(6, 5, 4, 4, 5, 4, 1, 4, 5, 4,
+                                        3, 4, 5, 4, 4, 3, 5, 4, 3, 3))
+family_of_genus  <- c(1, 1, 1, 2, 2, 3, 3, 4, 4, 4, 5, 5, 6, 6, 6, 7, 7, 8, 8, 8)
+phylum_of_family <- c(1, 1, 1, 2, 2, 2, 3, 3)
+
+taxonomy <- data.frame(
+  species = paste0("Species_", seq_along(genus_of_species)),
+  genus   = paste0("Genus_", LETTERS[genus_of_species]),
+  family  = paste0("Family_", family_of_genus[genus_of_species]),
+  phylum  = paste0("Phylum_", c("I", "II", "III")[phylum_of_family[family_of_genus[genus_of_species]]])
+)
+head(taxonomy)
+```
+
+The compositions are logistic-normal. In the true model all the species of
+`Family_4` have coefficient 4, those of `Genus_N` coefficient -6 and all the
+others 0: subjects with more `Family_4` have a higher response, subjects with
+more `Genus_N` a lower one.
+
+```{r simulate}
+n <- 300
+p <- nrow(taxonomy)
+W <- cbind(matrix(rnorm(n * (p - 1)), n), 0)
+X <- exp(W) / rowSums(exp(W))            # n x p compositions, rows sum to one
+colnames(X) <- taxonomy$species
+
+beta_true <- rep(0, p)
+beta_true[taxonomy$family == "Family_4"] <- 4
+beta_true[taxonomy$genus == "Genus_N"]   <- -6
+
+eta <- drop(X %*% beta_true)
+y <- eta + rnorm(n, sd = sd(eta) / sqrt(2))   # signal-to-noise ratio 2
+
+train <- 1:240
+test  <- 241:300
+```
+
+## 2. The tree
+
+`brs_tree()` turns the taxonomy table into the two matrices used by the
+sampler. The columns must go from the finest rank (the leaves, in the same
+order as the columns of `X`) to the coarsest; use `finest_first = FALSE` for
+the usual Kingdom-to-Species order.
+
+```{r tree}
+tree <- brs_tree(taxonomy)
+tree
+```
+
+* `tree$M` is the node index matrix: row $i$ lists the nodes on the path from
+  species $i$ to its phylum (the root is implicit).
+* `tree$A` is the ancestral-path matrix: `A[i, v] = 1` when node `v` is species
+  $i$ or one of its ancestors, so `X %*% A` is the total abundance below every
+  node.
+
+```{r tree-matrices}
+tree$M[1:3, ]
+dim(tree$A)
+```
+
+`Genus_G` contains a single species. Nodes with a single child are kept in the
+tree, but by default (`chain_aware = TRUE`) they are always split: splitting
+them does not change the groups of taxa, so the data cannot inform that choice.
+
+## 3. Fitting the model
+
+`BRS_Gaussian()` fits the model to a continuous response. `X` can be given
+directly as the compositions. The prior hyperparameters default to those of
+the paper; `brs_hyperparameters()` shows them.
+
+```{r hyper}
+brs_hyperparameters(tree$M, n = length(train), family = "gaussian")
+```
+
+Here `c_beta` and `c_theta` scale the prior variances of the leaf coefficients
+and of the other covariates, `a_sigma`, `b_sigma` are the parameters of the
+inverse-gamma prior of the error variance, and `tau`, `kappa` define the prior
+on the subtree: the probability of splitting a node into level $l$ has prior
+mean $e^{-\tau l}$, which decreases with depth (0.15 at the deepest level), and
+concentration $\kappa_0$.
+
+```{r fit}
+fit <- BRS_Gaussian(y[train], X[train, ], A = tree$A, M = tree$M,
+                    num_iter = 20000, num_burn = 10000, num_thin = 10,
+                    pb = FALSE)
+fit
+```
+
+The chain starts from the coarsest tree (only the phyla) and keeps one draw
+every `num_thin` iterations after the burn-in.
+
+## 4. The selected groups
+
+The posterior probability that a node is active is its *tree-constrained
+posterior probability of inclusion* (TCPPI). The **median probability tree**
+collects the nodes with TCPPI at least 0.5; its leaves are the selected groups
+of taxa.
+
+```{r summary}
+s <- summary(fit)
+s
+```
+
+The model recovers the true structure: `Phylum_II` is split into its families,
+and within `Family_6` into its genera, so that `Family_4` and `Genus_N` are
+separate groups, while `Phylum_I` and `Phylum_III` stay whole. The plot shows
+the TCPPI of every node (darker is higher; dotted branches have TCPPI below
+0.5).
+
+```{r plot, fig.height = 4}
+plot(fit)
+```
+
+The TCPPI of all the nodes are in `s$tcppi`, and the group of every species in
+`s$partition`.
+
+## 5. Reading the effects
+
+`brs_effects()` returns, for every group, the posterior distribution of the
+effect of **increasing the abundance of the group by one percentage point
+while all the other taxa decrease in proportion to their mean abundance**. For
+a continuous response this is a change in the mean response; for a binary
+response, a change in the log-odds.
+
+```{r effects}
+eff <- brs_effects(fit, X[train, ])
+eff[, c("label", "n_leaves", "mean_abundance", "mean", "lower", "upper", "p_positive")]
+```
+
+`Family_4` has a positive effect and `Genus_N` a negative one, with credible
+intervals far from zero. `p_positive` is the posterior probability that the
+effect is positive. Note that `Phylum_I` and `Phylum_III` also have small
+negative effects: shifting abundance *towards* them means shifting it *away*
+from the other taxa, `Family_4` included. Effects are always relative to the
+rest of the composition.
+
+The effect of any node, selected or not, can be requested by index or label:
+
+```{r effects-node}
+brs_effects(fit, X[train, ], nodes = c("Phylum_II", "Genus_N"))[, c("label", "mean", "lower", "upper")]
+```
+
+## 6. Convergence
+
+Running several chains from opposite starting trees (the coarsest and the full
+tree) is the most direct check: if they reach the same TCPPI, the sampler is
+not stuck in a local mode. `run_multiple_chains()` does this and reports R-hat
+values (close to 1, below about 1.05, when the chains agree).
+
+```{r chains}
+mc <- run_multiple_chains("gaussian", n_chains = 4, seed = 1,
+                          y = y[train], X = X[train, ], A = tree$A, M = tree$M,
+                          num_iter = 20000, num_burn = 10000, num_thin = 10,
+                          pb = FALSE)
+str(mc$diagnostics)
+```
+
+The log-likelihood of every iteration is in `fit$ll`:
+
+```{r trace, fig.height = 3.5}
+plot(fit$ll, type = "l", xlab = "Iteration", ylab = "Log-likelihood")
+abline(v = 10000, lty = 2)
+```
+
+## 7. Prediction
+
+`predict()` gives the posterior mean prediction for new compositions.
+
+```{r predict}
+y_hat <- predict(fit, X[test, ])
+c(test_MSE = mean((y[test] - y_hat)^2), variance_of_y = var(y[test]))
+```
+
+Passing `Xnew` to `BRS_Gaussian()` also returns posterior predictive draws in
+`fit$ypred`.
+
+## 8. Binary response and other covariates
+
+For a binary response `BRS_Binary()` has the same interface (the sampler uses
+Pólya-Gamma data augmentation). Non-compositional covariates go in `Z`; it is
+advisable to standardise them. Here the outcome depends on the same groups
+and on an `age` variable.
+
+```{r binary}
+age <- rnorm(n)
+Z <- cbind(age = age)
+yb <- rbinom(n, 1, plogis(2 * (eta - mean(eta)) / sd(eta) + 0.8 * age))
+
+fit_b <- BRS_Binary(yb[train], X[train, ], Z = Z[train, , drop = FALSE],
+                    A = tree$A, M = tree$M,
+                    num_iter = 20000, num_burn = 10000, num_thin = 10, pb = FALSE)
+summary(fit_b)
+```
+
+The effects are now changes in the log-odds, and `predict()` returns
+probabilities. The area under the ROC curve on the test set:
+
+```{r binary-pred}
+prob <- predict(fit_b, X[test, ], newZ = Z[test, , drop = FALSE])
+auc <- function(y, score) {
+  r <- rank(score)
+  (sum(r[y == 1]) - sum(y == 1) * (sum(y == 1) + 1) / 2) / (sum(y == 1) * sum(y == 0))
+}
+auc(yb[test], prob)
+brs_effects(fit_b, X[train, ])[, c("label", "mean", "lower", "upper", "p_positive")]
+```
+
+## 9. Using your own data
+
+* **Compositions.** Rows of `X` must sum to one; zeros are allowed (no
+  pseudo-counts are needed). From a count table, divide every row by its total.
+* **Taxonomy.** One row per taxon, in the same order as the columns of `X`.
+  Missing ranks need an explicit label (for instance `"unclassified"`): groups
+  are identified by their whole path, so the same label under different
+  parents gives different nodes.
+* **Chain length.** The examples above use 20,000 iterations. Large trees
+  (hundreds of taxa) need longer chains: check convergence with
+  `run_multiple_chains()` before reading the results.
+* **Other covariates.** Standardise `Z`; its coefficients are in
+  `summary(fit)$theta`.
+
+## Reference
+
+Fabbrico, D., Pedone, M., Argiento, R., Di Renzo, L., Amedei, A. and
+Stingo, F. C. *Bayesian Relative-Shift Regression*.

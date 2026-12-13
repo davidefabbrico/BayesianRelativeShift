@@ -1,2 +1,9 @@
 ^.*\.Rproj$
 ^\.Rproj\.user$
+^\.Rhistory$
+^R/\.Rhistory$
+^\.DS_Store$
+^src/\.DS_Store$
+^README\.md$
+^docs$
+^tutorial$

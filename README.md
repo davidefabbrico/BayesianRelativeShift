@@ -1,124 +1,114 @@
 # BayesianRelativeShift
 
-Bayesian Relative-Shift regression for compositional covariates with a taxonomic tree.
+**Bayesian relative-shift regression for compositional covariates on a taxonomic tree.**
 
-`BayesianRelativeShift` fits a fully Bayesian regression model in which the covariates are
-compositions, that is non-negative vectors whose entries sum to one, and in which a known
-taxonomic tree is used to decide at which resolution the covariates should enter the model.
-The model works directly on the raw proportions, so no log-ratio transformation is needed
-and each coefficient keeps its interpretation on the compositional scale, measuring the
-effect of increasing one component while decreasing a reference component. The taxonomic
-resolution is not fixed in advance but selected jointly with the regression coefficients by
-a Metropolis-within-Gibbs sampler that explores the space of valid subtrees through local
-split and merge moves. Continuous and binary responses are both supported.
+`BayesianRelativeShift` fits regression models in which the covariates are
+compositions (non-negative vectors that sum to one, such as the relative
+abundances of microbial taxa) and the taxa are the leaves of a known taxonomic
+tree. The model works directly on the raw proportions, so no log-ratio
+transformation or pseudo-count is needed, and the coefficients keep their
+interpretation as *relative shifts*: the change in the response when abundance
+moves from some taxa to others.
+
+The taxonomic resolution is not fixed in advance. The model selects a subtree
+whose leaves are groups of taxa sharing the same coefficient (a whole phylum in
+one part of the tree, single genera in another), jointly with the coefficients,
+through a Metropolis-within-Gibbs sampler with split and merge moves on the
+space of subtrees. The posterior quantifies the uncertainty on the tree as well
+as on the effects.
+
+- Continuous responses (`BRS_Gaussian`) and binary responses (`BRS_Binary`,
+  through Pólya-Gamma data augmentation).
+- Optional non-compositional covariates (for instance clinical variables).
+- Sampler written in C++ (`Rcpp`, `RcppArmadillo`).
 
 ## Installation
 
-The repository is not yet an installable R package (the `Rcpp` export files are still
-the template ones). Until it is, compile the sampler and source the R code directly:
-
 ```r
-Rcpp::sourceCpp("src/MCMC.cpp")
-source("R/samplerCpp.R")
-source("R/utils.R")
+# install.packages("remotes")
+remotes::install_github("davidefabbrico/BayesianRelativeShift", build_vignettes = TRUE)
 ```
 
-The sampler is written in C++ through `Rcpp`/`RcppArmadillo`, so a working compiler
-toolchain is required (Rtools on Windows, Xcode command line tools on macOS). The binary
-model additionally uses `BayesLogit` for the Pólya-Gamma draws.
+A compiler toolchain is required: Rtools on Windows, the Xcode command line
+tools on macOS (`xcode-select --install`).
 
 ## Quick start
-
-The two entry points are `BRS_Gaussian` for continuous responses and `BRS_Binary` for
-binary ones. Both take the node-level design matrix `X %*% A` (the leaf compositions
-times the ancestral-path matrix `A`, so that each column is the total relative abundance
-of the taxa below a node), the matrix `A` itself and the node index matrix `M` (one row
-per leaf, leaves in the first column, root column removed). The tree must be
-*uncompacted*: nodes with a single child are kept as separate nodes.
 
 ```r
 library(BayesianRelativeShift)
 
-# simulate a compositional design with a taxonomy
-dat <- gendata_scenario(n = 200, p = 100, scenario = 1, family = "gaussian")
+# taxonomy table: one row per taxon (same order as the columns of X),
+# columns from the finest rank to the coarsest
+tree <- brs_tree(taxonomy)
 
-M <- dat$M2[, -ncol(dat$M2)]          # drop the root column
-fit <- BRS_Gaussian(
-  y        = dat$y - mean(dat$y),     # no intercept: centre the response
-  X        = dat$x %*% dat$A,
-  A        = dat$A,
-  M        = M,
-  num_iter = 10000,
-  num_burn = 5000,
-  num_thin = 5,
-  Xnew     = dat$xtest %*% dat$A,
-  tau      = -log(0.15) / ncol(M),     # prior mean 0.15 for the splits into the deepest level
-  kappa    = nrow(M) / length(unique(as.vector(M[, -1]))),  # kappa_0 = leaves / internal nodes
-  adaptive_moves = FALSE
-)
+# X: n x p compositions (rows sum to one); y: continuous response
+fit <- BRS_Gaussian(y, X, A = tree$A, M = tree$M,
+                    num_iter = 20000, num_burn = 10000, num_thin = 10)
+
+summary(fit)              # groups of taxa of the median probability tree
+brs_effects(fit, X)       # relative-shift effect of every group
+plot(fit)                 # tree with the posterior inclusion probabilities
+predict(fit, X_new)       # predictions for new compositions
 ```
 
-For a binary response the call is the same, with `family = "binomial"` in the data
-generation and `BRS_Binary` in place of `BRS_Gaussian`.
+For a binary response use `BRS_Binary()` with the same arguments; other
+covariates go in `Z`.
 
-```r
-dat <- gendata_scenario(n = 200, p = 100, scenario = 1, family = "binomial")
+## Tutorial
 
-fit <- BRS_Binary(
-  y        = dat$y,
-  X        = dat$x %*% dat$A,
-  A        = dat$A,
-  M        = dat$M2[, -ncol(dat$M2)],
-  num_iter = 10000,
-  num_burn = 5000,
-  num_thin = 5
-)
-```
+A complete worked example (simulated data, continuous and binary responses,
+effects, convergence checks, prediction) is in the tutorial:
 
-## Main arguments
+- after installation: `vignette("BRS-tutorial", package = "BayesianRelativeShift")`;
+- as a web page: [`docs/tutorial.html`](docs/tutorial.html) (download it and open
+  it in a browser, or enable GitHub Pages on the `docs/` folder to view it at
+  `https://davidefabbrico.github.io/BayesianRelativeShift/tutorial.html`).
 
-| Argument | Meaning |
+## Main functions
+
+| Function | Purpose |
 | --- | --- |
-| `y`, `X` | response and node-level design matrix `X %*% A` (leaf compositions summing to one, times `A`) |
-| `Z` | optional matrix of non-compositional covariates |
-| `A`, `M` | ancestral-path matrix and node index matrix of the (uncompacted) taxonomic tree, root removed |
-| `priors` | prior hyperparameters, `c(c_beta, c_theta, a_sigma, b_sigma, alpha0, beta0)`; `alpha0`, `beta0` are used only when `adaptive_levels = FALSE` |
-| `N` | number of nodes involved in a split or merge move; must be 1 |
-| `num_iter`, `num_burn`, `num_thin` | length of the chain, burn-in and thinning |
-| `Xnew`, `Znew` | optional test matrices, for out-of-sample prediction |
-| `adaptive_levels`, `tau`, `kappa` | depth-dependent prior on the subtree: an active node is split (all its children active) with probability pi_l, l the depth of its children (l = 1 for the children of the root, always active); a split is a single Bernoulli event whatever the number of children, as in Duan, Clancy and Szczesniak (2016); pi_l is shared by all the splits into level l, pi_l ~ Beta(kappa exp(-tau l), kappa (1 - exp(-tau l))), and is integrated out in the tree update |
-| `init_minimal` | start the chain from the coarsest tree (only the children of the root active) instead of the full tree |
-| `store_trees` | keep `A` and `M` of every saved draw (Gaussian only; `FALSE` for large trees) |
-| `adaptive_moves`, `lambda` | adaptive split and merge probabilities |
-| `gprior`, `g` | $g$-prior on the coefficients, Gaussian model only |
+| `brs_tree()` | Build the tree matrices `A` and `M` from a taxonomy table |
+| `BRS_Gaussian()`, `BRS_Binary()` | Fit the model to a continuous or binary response |
+| `summary()` | Median probability tree (selected groups), posterior inclusion probabilities, coefficients |
+| `brs_effects()` | Posterior of the relative-shift effect of groups of taxa |
+| `predict()` | Predictions for new compositions |
+| `plot()`, `tree_plot_minimal()` | Tree with the posterior inclusion probability of every node |
+| `run_multiple_chains()`, `compute_rhat()` | Convergence checks with chains started from opposite trees |
+| `brs_hyperparameters()` | Default prior hyperparameters |
+| `gendata_scenario()` | Simulated data from the scenarios of the paper |
 
-## Output
+## The model
 
-Both functions return a list with the posterior draws of the visited trees (`model`, one
-column per node), of the regression coefficients on the leaves of the current tree
-(`beta`; the coefficient of the original leaf i is `(A %*% beta)[i]`), of the
-non-compositional coefficients (`theta`) and, in the Gaussian case, of the error variance
-(`sigma`). `pi` holds draws of the level splitting probabilities from their full conditional given the tree (one column per level); `level`
-and `parent` give the depth and the parent of every node. The Gaussian sampler also returns
-the matrices `M` and `A` of every saved draw when `store_trees = TRUE`. The accepted moves
-are in `move` and `accept`, the log-likelihood trace in `ll` and the out-of-sample
-predictions in `ypred` when a test set is supplied.
+For subject $i$ with composition $x_i = (x_{i1}, \dots, x_{ip})$ and other
+covariates $z_i$,
 
-## Utilities
+$$\eta_i = \sum_{j=1}^p x_{ij}\beta_j + z_i^\top\theta,$$
 
-The package also provides helpers used in the paper, among them `gendata_scenario` for
-simulating compositional data with a taxonomy, `matnode` and `expmat` for building `M` and
-`A` from a taxonomy table (note: the trimming of single-child nodes in `matnode` is not
-reliable; use trees without compaction), `level_prior` for the Beta prior of the level
-splitting probabilities, `run_multiple_chains` for convergence diagnostics on chains started from
-the minimal and the full tree, `hierarchical_mppi_threshold` for summarising the selected tree
-through the tree-constrained posterior probabilities of inclusion, `tree_plot` and
-`tree_plot_minimal` for visualising it, and `confusion_matrix`, `sel_met` and
-`compute_auc` for evaluating selection performance.
+where $\eta_i$ is the mean of a continuous response or the log-odds of a binary
+one. The leaf coefficients are constant within the groups defined by the
+leaves of a subtree $T_\gamma$ of the taxonomy. A node of $T_\gamma$ is split
+(all its children become active) with probability $\pi_l$, $l$ the depth of its
+children, and
 
-## Reference
+$$\pi_l \sim \mathrm{Beta}\big(\kappa_0 e^{-\tau l},\ \kappa_0(1 - e^{-\tau l})\big),$$
+
+so that splitting is less likely deeper in the tree. Nodes with a single child
+are always split, since splitting them does not change the groups of taxa.
+The default hyperparameters are those of the paper (see
+`?brs_hyperparameters`).
+
+The effect reported by `brs_effects()` for a group $G$ is the change in
+$\eta$ when the abundance of $G$ increases by one percentage point and all the
+other taxa decrease in proportion to their mean abundance.
+
+## Citation
 
 If you use this package, please cite
 
-> Fabbrico, D., Pedone, M., Argiento, R., Di Renzo, L., Amedei, A. and Stingo, F. C.
-> Bayesian Relative-Shift Regression.
+> Fabbrico, D., Pedone, M., Argiento, R., Di Renzo, L., Amedei, A. and
+> Stingo, F. C. *Bayesian Relative-Shift Regression*.
+
+## License
+
+GPL (>= 2)

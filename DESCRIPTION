@@ -1,10 +1,48 @@
 Package: BayesianRelativeShift
 Type: Package
-Title: Concise Summary of What the Package Does
-Version: 0.0.1
-Date: 2026-03-18
-Authors@R: person("Your", "Name", role = c("aut", "cre"), email = "your@email.com")
-Description: More about what it does (maybe more than one line).
+Title: Bayesian Relative-Shift Regression for Compositional Covariates on a Tree
+Version: 0.1.0
+Date: 2026-12-13
+Authors@R: c(
+    person("Davide", "Fabbrico", role = c("aut", "cre"),
+           email = "davide.fabbrico@unifi.it"),
+    person("Matteo", "Pedone", role = "aut"),
+    person("Raffaele", "Argiento", role = "aut"),
+    person("Laura", "Di Renzo", role = "aut"),
+    person("Amedeo", "Amedei", role = "aut"),
+    person("Francesco C.", "Stingo", role = "aut"))
+Description: Fully Bayesian regression with compositional covariates (for
+    instance relative abundances of microbial taxa) placed on the leaves of a
+    taxonomic tree. The model works on the raw proportions through
+    relative-shift coefficients and selects, jointly with the coefficients,
+    the taxonomic resolution at which every part of the tree enters the
+    model, by a Metropolis-within-Gibbs sampler on the space of subtrees with
+    split and merge moves. Continuous and binary (through Polya-Gamma data
+    augmentation) responses are supported, with optional non-compositional
+    covariates.
 License: GPL (>= 2)
-Imports: Rcpp (>= 1.1.1)
-LinkingTo: Rcpp
+URL: https://github.com/davidefabbrico/BayesianRelativeShift
+BugReports: https://github.com/davidefabbrico/BayesianRelativeShift/issues
+Encoding: UTF-8
+Depends: R (>= 4.0)
+Imports:
+    BayesLogit,
+    graphics,
+    grDevices,
+    igraph,
+    posterior,
+    Rcpp (>= 1.0.0),
+    stats,
+    utils
+LinkingTo:
+    Rcpp,
+    RcppArmadillo
+Suggests:
+    ggplot2,
+    knitr,
+    MASS,
+    mvtnorm,
+    rmarkdown
+VignetteBuilder: knitr
+Roxygen: list(markdown = TRUE)
+RoxygenNote: 7.3.3

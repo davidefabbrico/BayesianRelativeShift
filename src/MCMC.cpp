@@ -28,32 +28,32 @@ void print_progress(int t, int iter, bool pb, const std::chrono::time_point<std:
   double speed = (t > 0) ? t / std::max(0.1, elapsed_sec) : 0;
   int remaining = static_cast<int>((iter - t) / std::max(1.0, speed));
 
-  std::cout << "\r\033[1;36m[";
+  Rcpp::Rcout << "\r\033[1;36m[";
 
   for (int i = 0; i < bar_width; ++i) {
-    if (i < pos || t >= iter) std::cout << "=";
-    else if (i == pos) std::cout << ">";
-    else std::cout << " ";
+    if (i < pos || t >= iter) Rcpp::Rcout << "=";
+    else if (i == pos) Rcpp::Rcout << ">";
+    else Rcpp::Rcout << " ";
   }
 
   int percent = static_cast<int>(std::ceil(progress * 100));
   if (t >= iter) percent = 100;
 
-  std::cout << "] \033[1;33m" << std::setw(3) << percent << "%\033[0m ";
-  std::cout << "Iter: \033[1;35m" << t + 1 << "\033[0m/\033[1;35m" << iter << "\033[0m ";
+  Rcpp::Rcout << "] \033[1;33m" << std::setw(3) << percent << "%\033[0m ";
+  Rcpp::Rcout << "Iter: \033[1;35m" << t + 1 << "\033[0m/\033[1;35m" << iter << "\033[0m ";
 
   if (elapsed_sec < 0.1) {
-    std::cout << "[\033[1;32m" << std::fixed << std::setprecision(1) << elapsed_sec*1000 << "ms\033[0m]";
+    Rcpp::Rcout << "[\033[1;32m" << std::fixed << std::setprecision(1) << elapsed_sec*1000 << "ms\033[0m]";
   } else {
-    std::cout << "[\033[1;32m" << std::fixed << std::setprecision(1) << elapsed_sec << "s\033[0m < \033[1;31m" << remaining << "s\033[0m]";
+    Rcpp::Rcout << "[\033[1;32m" << std::fixed << std::setprecision(1) << elapsed_sec << "s\033[0m < \033[1;31m" << remaining << "s\033[0m]";
   }
 
-  std::cout << " (\033[1;34m~" << std::fixed << std::setprecision(1) << speed << " it/s\033[0m)";
-  std::cout.flush();
+  Rcpp::Rcout << " (\033[1;34m~" << std::fixed << std::setprecision(1) << speed << " it/s\033[0m)";
+  Rcpp::Rcout.flush();
 
   if (t >= iter - 1) {
-    std::cout << "\n\033[1;32mMCMC completed successfully!\033[0m\n";
-    std::cout << "Total time: \033[1;36m" << elapsed_sec << " seconds\033[0m\n";
+    Rcpp::Rcout << "\n\033[1;32mMCMC completed successfully!\033[0m\n";
+    Rcpp::Rcout << "Total time: \033[1;36m" << elapsed_sec << " seconds\033[0m\n";
   }
 }
 
@@ -68,6 +68,8 @@ struct TreeInfo {
   arma::ivec parent;
   arma::ivec depth;
   int n_levels;
+  std::vector<std::vector<int>> children;   // 0-based children of each node
+  std::vector<int> top_down;                // nodes ordered by increasing depth
 };
 
 // The sampler supports uncompacted trees only: every node must occupy a single
@@ -107,6 +109,13 @@ static TreeInfo tree_info_cpp(const arma::imat& M, int d) {
   if (arma::any(info.parent == -2))
     Rcpp::stop("some columns of X do not correspond to any node of M.");
   info.n_levels = n_col;
+  info.children.assign(d, std::vector<int>());
+  for (int j = 0; j < d; j++)
+    if (info.parent(j) > 0) info.children[info.parent(j) - 1].push_back(j);
+  info.top_down.resize(d);
+  for (int j = 0; j < d; j++) info.top_down[j] = j;
+  std::stable_sort(info.top_down.begin(), info.top_down.end(),
+                   [&](int a, int b) { return info.depth(a) < info.depth(b); });
   return info;
 }
 
@@ -180,7 +189,8 @@ static bool split_counts_cpp(const arma::ivec& model,
                              const arma::ivec& parent,
                              const arma::ivec& depth,
                              int n_levels,
-                             arma::vec& succ, arma::vec& fail) {
+                             arma::vec& succ, arma::vec& fail,
+                             bool chain_aware = false) {
   const int d = model.n_elem;
   std::vector<int> n_child(d, 0), n_child_on(d, 0);
   for (int j = 0; j < d; j++) {
@@ -200,6 +210,12 @@ static bool split_counts_cpp(const arma::ivec& model,
   for (int v = 0; v < d; v++) {
     if (model(v) == 0 || n_child[v] == 0) continue;
     if (n_child_on[v] > 0 && n_child_on[v] < n_child[v]) return false;
+    // Chain-aware prior: a node with a single child is always split (the split
+    // does not change the partition of the taxa) and does not enter pi_l.
+    if (chain_aware && n_child[v] == 1) {
+      if (n_child_on[v] == 0) return false;
+      continue;
+    }
     const int l = depth(v) + 1;                 // level opened by the split
     if (n_child_on[v] == n_child[v]) succ(l - 1) += 1.0;
     else                             fail(l - 1) += 1.0;
@@ -215,10 +231,11 @@ static double log_prior_tree_cpp(const arma::ivec& model,
                                  const arma::vec&  a_lvl,
                                  const arma::vec&  b_lvl,
                                  const arma::ivec& parent,
-                                 const arma::ivec& depth) {
+                                 const arma::ivec& depth,
+                                 bool chain_aware = false) {
   const int n_levels = a_lvl.n_elem;
   arma::vec succ, fail;
-  if (!split_counts_cpp(model, parent, depth, n_levels, succ, fail)) return R_NegInf;
+  if (!split_counts_cpp(model, parent, depth, n_levels, succ, fail, chain_aware)) return R_NegInf;
   double lp = 0.0;
   for (int l = 0; l < n_levels; l++) {
     if (succ(l) + fail(l) == 0.0) continue;
@@ -236,10 +253,11 @@ static void draw_pi_levels_cpp(const arma::ivec& model,
                                const arma::ivec& depth,
                                const arma::vec&  a_lvl,
                                const arma::vec&  b_lvl,
-                               arma::vec&        pi_lvl) {
+                               arma::vec&        pi_lvl,
+                               bool chain_aware = false) {
   const int n_levels = a_lvl.n_elem;
   arma::vec succ, fail;
-  if (!split_counts_cpp(model, parent, depth, n_levels, succ, fail))
+  if (!split_counts_cpp(model, parent, depth, n_levels, succ, fail, chain_aware))
     Rcpp::stop("internal error: the current tree is not valid.");
   pi_lvl.set_size(n_levels);
   for (int l = 0; l < n_levels; l++)
@@ -550,6 +568,93 @@ static MoveResult move_tree_cpp(arma::imat Acurr, arma::imat Mcurr,
               numAddOld - aD, numDeleteOld};
 }
 
+// ---------------------------------------------------------------------------
+// Chain-aware moves. A node with a single child (a link of a chain, e.g. a genus
+// with one species) is always split: splitting it does not change the partition
+// of the taxa, hence neither the design matrix nor the likelihood. The trees
+// visited are therefore "closed": every active node with a single child has its
+// child active, and the leaves of T_gamma are leaves of T or nodes with at least
+// two children. A split opens a leaf of T_gamma and follows the chains below
+// its children; a merge closes a node with at least two children all of whose
+// active descendants are links of chains or leaves of T_gamma. Equivalent to
+// fitting on the tree with the chains compacted, with the levels kept as the
+// depths of the taxonomic tree.
+
+// Activates the single child of every active node with one child, top down.
+static void chain_close_cpp(arma::ivec& model, const TreeInfo& tree) {
+  for (int v : tree.top_down)
+    if (model(v) == 1 && tree.children[v].size() == 1)
+      model(tree.children[v][0]) = 1;
+}
+
+// Split candidates (leaves of T_gamma with children) and merge candidates.
+static void chain_candidates_cpp(const arma::ivec& model, const TreeInfo& tree,
+                                 std::vector<int>& add, std::vector<int>& del) {
+  const int d = model.n_elem;
+  add.clear(); del.clear();
+  // simple(w): the active subtree below w is a chain ending in a leaf of T_gamma.
+  std::vector<char> simple(d, 0);
+  for (int k = d - 1; k >= 0; k--) {
+    const int w = tree.top_down[k];
+    if (model(w) == 0) continue;
+    const auto& ch = tree.children[w];
+    bool split = false;
+    for (int c : ch) if (model(c) == 1) { split = true; break; }
+    if (!split) { simple[w] = 1; if (!ch.empty()) add.push_back(w); }
+    else if (ch.size() == 1) simple[w] = simple[ch[0]];
+  }
+  for (int u = 0; u < d; u++) {
+    if (model(u) == 0 || tree.children[u].size() < 2) continue;
+    bool ok = true;
+    for (int c : tree.children[u]) if (model(c) == 0 || !simple[c]) { ok = false; break; }
+    if (ok) del.push_back(u);
+  }
+  std::sort(add.begin(), add.end());
+}
+
+// A and M of a tree given its active nodes.
+static void model_to_AM_cpp(const arma::ivec& model, const arma::imat& M_fix,
+                            arma::imat& A, arma::imat& M) {
+  A.zeros(M_fix.n_rows, model.n_elem);
+  M.zeros(M_fix.n_rows, M_fix.n_cols);
+  for (arma::uword i = 0; i < M_fix.n_rows; i++)
+    for (arma::uword j = 0; j < M_fix.n_cols; j++) {
+      const int node = M_fix(i, j);
+      if (model(node - 1) == 1) { M(i, j) = node; A(i, node - 1) = 1; }
+    }
+}
+
+// One chain-aware split (do_add) or merge of a node drawn uniformly (u in [0, 1)).
+static MoveResult chain_move_cpp(const arma::ivec& model, const TreeInfo& tree,
+                                 const arma::imat& M_fix, bool do_add, double u) {
+  std::vector<int> add, del, add_p, del_p;
+  chain_candidates_cpp(model, tree, add, del);
+  arma::ivec prop = model;
+  const std::vector<int>& pool = do_add ? add : del;
+  if (!pool.empty()) {
+    int idx = (int)std::floor(u * (double)pool.size());
+    if (idx >= (int)pool.size()) idx = (int)pool.size() - 1;
+    const int v = pool[idx];
+    if (do_add) {
+      for (int c : tree.children[v]) prop(c) = 1;
+      chain_close_cpp(prop, tree);
+    } else {
+      std::vector<int> stack(tree.children[v].begin(), tree.children[v].end());
+      while (!stack.empty()) {
+        const int w = stack.back(); stack.pop_back();
+        prop(w) = 0;
+        for (int c : tree.children[w]) stack.push_back(c);
+      }
+    }
+  }
+  chain_candidates_cpp(prop, tree, add_p, del_p);
+  MoveResult res;
+  model_to_AM_cpp(prop, M_fix, res.A_prop, res.M_prop);
+  res.numAdd_prop = (int)add_p.size();  res.numDelete_prop = (int)del_p.size();
+  res.numAdd_curr = (int)add.size();    res.numDelete_curr = (int)del.size();
+  return res;
+}
+
 // Probability of proposing a split and the tree depth metric it is based on.
 struct AdaptResult {
   double add;
@@ -750,12 +855,11 @@ static arma::vec rmvnorm_cpp(const arma::vec& mu, const arma::mat& Sigma) {
   return mu + eigvec * arma::diagmat(arma::sqrt(eigval)) * arma::randn(k);
 }
 
-// [[Rcpp::export]]
-
 // Main sampler for the Gaussian case. Each iteration proposes a split or a merge on
 // the tree, accepts it with a Metropolis-Hastings step based on the marginal
 // likelihood, and then updates the inclusion probabilities, the regression
 // coefficients and the error variance by Gibbs sampling.
+// [[Rcpp::export]]
 Rcpp::List relativeShiftMCMC_gaussian_cpp(
     arma::vec  y,
     arma::mat  X,
@@ -779,7 +883,8 @@ Rcpp::List relativeShiftMCMC_gaussian_cpp(
     double     lambda,
     bool       pb,
     bool       init_minimal = false,
-    bool       store_trees  = true
+    bool       store_trees  = true,
+    bool       chain_aware  = false
 ) {
 
   auto start = std::chrono::steady_clock::now();
@@ -821,6 +926,11 @@ Rcpp::List relativeShiftMCMC_gaussian_cpp(
   arma::imat M_curr = M;
   arma::imat A_curr = A;
   if (init_minimal) init_minimal_tree_cpp(M_fix, A_curr, M_curr);
+  if (chain_aware) {
+    arma::ivec m0 = current_model_cpp(A_curr);
+    chain_close_cpp(m0, tree);
+    model_to_AM_cpp(m0, M_fix, A_curr, M_curr);
+  }
 
   // The marginal likelihood and the coefficients are defined on the leaves of
   // the current tree (Equation 2 of the paper): l indexes those leaves.
@@ -841,26 +951,28 @@ Rcpp::List relativeShiftMCMC_gaussian_cpp(
       beta(j) = R::rnorm(0.0, std::sqrt(c_beta * sigma));
   }
 
-  MoveResult init_move = move_tree_cpp(A_curr, M_curr, M_fix, N, /*do_add=*/false);
+  MoveResult init_move = chain_aware
+    ? chain_move_cpp(model, tree, M_fix, /*do_add=*/false, 0.0)
+    : move_tree_cpp(A_curr, M_curr, M_fix, N, /*do_add=*/false);
   int numAdd_curr    = init_move.numAdd_curr;
   int numDelete_curr = init_move.numDelete_curr;
 
   int print_freq;
   if (num_iter <= 500) {
     print_freq = 100;
-    std::cout << "\033[1;33m";
-    std::cout << "-----------------------------------------------------------------\n";
-    std::cout << " WARNING: Only " << num_iter << " iterations requested.\n";
-    std::cout << " For reliable MCMC results, consider increasing to at least 1000.\n";
-    std::cout << "-----------------------------------------------------------------\n";
-    std::cout << "\033[0m";
+    Rcpp::Rcout << "\033[1;33m";
+    Rcpp::Rcout << "-----------------------------------------------------------------\n";
+    Rcpp::Rcout << " WARNING: Only " << num_iter << " iterations requested.\n";
+    Rcpp::Rcout << " For reliable MCMC results, consider increasing to at least 1000.\n";
+    Rcpp::Rcout << "-----------------------------------------------------------------\n";
+    Rcpp::Rcout << "\033[0m";
   } else {
     print_freq = static_cast<int>(std::pow(10, std::floor(std::log10(num_iter)) - 1));
     print_freq = std::max(200, print_freq);
   }
 
   if (pb) {
-    std::cout << "\033[1;34mStarting MCMC with " << num_iter << " iterations...\033[0m\n";
+    Rcpp::Rcout << "\033[1;34mStarting MCMC with " << num_iter << " iterations...\033[0m\n";
   }
 
 
@@ -912,7 +1024,9 @@ Rcpp::List relativeShiftMCMC_gaussian_cpp(
         else if (numAdd_curr    == 0) do_add = false;
         else                          do_add = (arma::randu() < pAdd);
 
-        MoveResult res = move_tree_cpp(A_curr, M_curr, M_fix, N, do_add);
+        MoveResult res = chain_aware
+          ? chain_move_cpp(model, tree, M_fix, do_add, arma::randu())
+          : move_tree_cpp(A_curr, M_curr, M_fix, N, do_add);
         arma::imat A_prop   = res.A_prop;
         arma::imat M_prop   = res.M_prop;
         int numAdd_prop     = res.numAdd_prop;
@@ -939,8 +1053,8 @@ Rcpp::List relativeShiftMCMC_gaussian_cpp(
           : arma::mat(n, 0, arma::fill::zeros);
 
         double log_prior_ratio =
-          log_prior_tree_cpp(proposemodel, a_lvl, b_lvl, tree.parent, tree.depth) -
-          log_prior_tree_cpp(model,        a_lvl, b_lvl, tree.parent, tree.depth);
+          log_prior_tree_cpp(proposemodel, a_lvl, b_lvl, tree.parent, tree.depth, chain_aware) -
+          log_prior_tree_cpp(model,        a_lvl, b_lvl, tree.parent, tree.depth, chain_aware);
 
         // The proposal ratio is added here, so accept_standard_cpp receives
         // r21 = r12 = 1.
@@ -1067,7 +1181,7 @@ Rcpp::List relativeShiftMCMC_gaussian_cpp(
         beta_out.row(it)       = beta.t();
         if (has_Z) theta_out.row(it) = theta.t();
         sigma_out(it)  = sigma;
-        draw_pi_levels_cpp(model, tree.parent, tree.depth, a_lvl, b_lvl, pi_lvl);
+        draw_pi_levels_cpp(model, tree.parent, tree.depth, a_lvl, b_lvl, pi_lvl, chain_aware);
         pi_out.row(it) = pi_lvl.t();
         cMove(it)      = do_add ? 1.0 : 0.0;
         pAccept(it)    = acc_prob;
@@ -1206,11 +1320,10 @@ static double accept_binary_cpp(const arma::mat& Xold,
     return std::max(std::min(log_accept, 700.0), -700.0);
 }
 
-// [[Rcpp::export]]
-
 // Main sampler for the binary case. Adds a Polya-Gamma augmentation step at the
 // start of each iteration and then follows the same scheme as the Gaussian sampler,
 // with beta and theta drawn from their conditionally Gaussian full conditionals.
+// [[Rcpp::export]]
 Rcpp::List relativeShiftMCMC_binary_cpp(
     arma::vec       y,
     arma::mat       X,
@@ -1232,7 +1345,8 @@ Rcpp::List relativeShiftMCMC_binary_cpp(
     bool            details,
     bool            pb,
     Rcpp::Function  rpg_func,
-    bool            init_minimal = false
+    bool            init_minimal = false,
+    bool            chain_aware  = false
 ) {
   auto start = std::chrono::steady_clock::now();
 
@@ -1268,6 +1382,11 @@ Rcpp::List relativeShiftMCMC_binary_cpp(
   arma::imat M_curr = M;
   arma::imat A_curr = A;
   if (init_minimal) init_minimal_tree_cpp(M_fix, A_curr, M_curr);
+  if (chain_aware) {
+    arma::ivec m0 = current_model_cpp(A_curr);
+    chain_close_cpp(m0, tree);
+    model_to_AM_cpp(m0, M_fix, A_curr, M_curr);
+  }
 
   // The marginal likelihood and the coefficients are defined on the leaves of
   // the current tree (Equation 2 of the paper): l indexes those leaves.
@@ -1287,7 +1406,9 @@ Rcpp::List relativeShiftMCMC_binary_cpp(
   arma::vec omega_pg = rpg_fast_cpp(n, eta_init, rpg_func);
   arma::vec kappa_pg = y - 0.5;
 
-  MoveResult init_move = move_tree_cpp(A_curr, M_curr, M_fix, N, false);
+  MoveResult init_move = chain_aware
+    ? chain_move_cpp(model, tree, M_fix, false, 0.0)
+    : move_tree_cpp(A_curr, M_curr, M_fix, N, false);
   int numAdd_curr    = init_move.numAdd_curr;
   int numDelete_curr = init_move.numDelete_curr;
 
@@ -1344,7 +1465,9 @@ Rcpp::List relativeShiftMCMC_binary_cpp(
         else if (numAdd_curr    == 0) do_add = false;
         else                          do_add = (Rcpp::runif(1)[0] < pAdd);
 
-        MoveResult res = move_tree_cpp(A_curr, M_curr, M_fix, N, do_add);
+        MoveResult res = chain_aware
+          ? chain_move_cpp(model, tree, M_fix, do_add, Rcpp::runif(1)[0])
+          : move_tree_cpp(A_curr, M_curr, M_fix, N, do_add);
         arma::imat A_prop  = res.A_prop;
         arma::imat M_prop  = res.M_prop;
         int numAdd_prop    = res.numAdd_prop;
@@ -1370,8 +1493,8 @@ Rcpp::List relativeShiftMCMC_binary_cpp(
           numAdd_prop, numDelete_prop, pAdd_prop);
 
         double lp_ratio =
-          log_prior_tree_cpp(proposemodel, a_lvl, b_lvl, tree.parent, tree.depth) -
-          log_prior_tree_cpp(model,        a_lvl, b_lvl, tree.parent, tree.depth);
+          log_prior_tree_cpp(proposemodel, a_lvl, b_lvl, tree.parent, tree.depth, chain_aware) -
+          log_prior_tree_cpp(model,        a_lvl, b_lvl, tree.parent, tree.depth, chain_aware);
 
         // The proposal ratio is added here, so accept_binary_cpp receives
         // r21 = r12 = 1.
@@ -1493,7 +1616,7 @@ Rcpp::List relativeShiftMCMC_binary_cpp(
 
         beta_out.row(it) = beta.t();
         if (has_Z) theta_out.row(it) = theta.t();
-        draw_pi_levels_cpp(model, tree.parent, tree.depth, a_lvl, b_lvl, pi_lvl);
+        draw_pi_levels_cpp(model, tree.parent, tree.depth, a_lvl, b_lvl, pi_lvl, chain_aware);
         pi_out.row(it) = pi_lvl.t();
         cMove(it)      = do_add ? 1.0 : 0.0;
         pAccept(it)    = acc_prob;
